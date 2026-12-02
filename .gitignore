@@ -183,6 +183,8 @@ config.*.bak
 *.bak_before_*
 output_bak_*/
 output_broken_*/
+.failed/
+.backup_*/
 *_~*
 .venv/
 .idea/

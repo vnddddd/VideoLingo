@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import hashlib
 import os
 import re
 import shutil
@@ -60,9 +61,11 @@ LOGS = PROJECT_ROOT / "logs"
 VIDEO_EXTS = (".mp4", ".mkv", ".webm", ".mov", ".m4v")
 
 # Provider wording for an exhausted balance, matched case-insensitively.
+# Avoid matching bare "402" which can appear in timestamps, line numbers, or byte counts.
 QUOTA_MARKERS = (
     "insufficient_user_quota", "insufficient_quota", "quota exceeded",
-    "余额不足", "额度不足", "用户额度", "402",
+    "余额不足", "额度不足", "用户额度",
+    "http 402", "error 402", "status 402", "402 payment",
 )
 
 
@@ -137,9 +140,30 @@ def tree_key(root: Path, video: Path):
     return (folders, natural_key(video))
 
 
+def is_playable(video: Path) -> bool:
+    """True for a real video file, not an AppleDouble stub.
+
+    macOS copy tools leave 4 KB "._name.mp4" stubs next to every real file.
+    They pass the extension filter but are not media, so ffmpeg rejects them
+    and the batch wastes a slot on a guaranteed failure. Any hidden file is
+    skipped for the same reason.
+    """
+    if video.name.startswith("."):
+        return False
+    if not video.is_file():
+        return False
+    return video.suffix.lower() in VIDEO_EXTS
+
+
 def safe_stem(video: Path) -> str:
-    stem = re.sub(r"[^0-9A-Za-z]+", "_", video.stem).strip("_")
-    return stem or "video"
+    raw = video.stem
+    stem = re.sub(r"[^0-9A-Za-z]+", "_", raw).strip("_")
+    # Preserve uniqueness for non-ASCII (e.g. Chinese) titles so failed runs
+    # do not collide and overwrite each other under .failed/.
+    if not stem or stem != re.sub(r"[\s_\-]+", "_", raw).strip("_"):
+        digest = hashlib.md5(str(video).encode("utf-8")).hexdigest()[:6]
+        return f"{stem}_{digest}" if stem else f"video_{digest}"
+    return stem
 
 
 def duration(path: Path) -> float:
@@ -256,6 +280,14 @@ def run_one(video: Path, log_file: Path) -> tuple[bool, float, str]:
 
 def quarantine(video: Path) -> None:
     """Move a failed run's output aside so the next video starts clean."""
+    # Remove the copied source video first; the original is untouched in --root,
+    # so keeping a multi-hundred-MB copy inside .failed/ only wastes disk space.
+    copied_video = OUTPUT / video.name
+    if copied_video.is_file():
+        try:
+            copied_video.unlink()
+        except OSError:
+            pass
     destination = FAILED_DIR / safe_stem(video)
     try:
         if destination.exists():
@@ -289,10 +321,7 @@ def main() -> int:
         return 1
 
     if args.recursive:
-        videos = [
-            f for f in root.rglob("*")
-            if f.is_file() and f.suffix.lower() in VIDEO_EXTS
-        ]
+        videos = [f for f in root.rglob("*") if is_playable(f)]
         rank = []
         if args.folder_order:
             rank = [name.strip().lower() for name in args.folder_order.split(",") if name.strip()]
@@ -307,10 +336,7 @@ def main() -> int:
 
         videos.sort(key=lambda v: (folder_rank(v), tree_key(root, v)))
     else:
-        videos = [
-            f for f in root.iterdir()
-            if f.is_file() and f.suffix.lower() in VIDEO_EXTS
-        ]
+        videos = [f for f in root.iterdir() if is_playable(f)]
         videos.sort(key=lesson_key)
     if args.only:
         videos = [v for v in videos if args.only.lower() in v.name.lower()]

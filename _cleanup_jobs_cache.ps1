@@ -7,21 +7,23 @@
 Add-Type -AssemblyName Microsoft.VisualBasic
 $ErrorActionPreference = 'Stop'
 
-$jobsRoot = 'D:\My\videolingo-live-dubber\runtime\browser_bridge\jobs'
-# 排除最新任务（正在使用/未完成），新任务出现时按需追加
-$excludeJobs = @('4c2ff8d769a1')
+$bridgeRoot = Join-Path $PSScriptRoot 'runtime\browser_bridge'
+$jobsRoot = Join-Path $bridgeRoot 'jobs'
+# 如需跳过特定任务，可把 job_id 加到这里
+$excludeJobs = @()
 # 只删这两个子目录。preview 必须保留：含 .confirmed_voice_map.json 音色确认状态
 $cacheSubdirs = @('audio','gpt_log')
-$logPath = 'D:\My\videolingo-live-dubber\runtime\browser_bridge\_cleanup_log.txt'
+$logPath = Join-Path $bridgeRoot '_cleanup_log.txt'
 
 # ---------- 前置检查 1：8765 不能被占用 ----------
 $conn = Get-NetTCPConnection -LocalPort 8765 -ErrorAction SilentlyContinue
 if ($conn) { Write-Host "!!! 中止：browser_bridge 正在运行，请先关闭服务 !!!" -ForegroundColor Red; exit 1 }
 
 # ---------- 前置检查 2：done 任务成品必须齐全 ----------
-$indexFile = 'D:\My\videolingo-live-dubber\runtime\browser_bridge\index.json'
+$indexFile = Join-Path $bridgeRoot 'index.json'
 if (-not (Test-Path -LiteralPath $indexFile)) { Write-Host "!!! 找不到 index.json，中止 !!!" -ForegroundColor Red; exit 1 }
 $idx = Get-Content -LiteralPath $indexFile -Raw | ConvertFrom-Json
+$doneJobIds = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
 $broken = @()
 foreach ($j in ($idx.jobs | Where-Object { $_.status -eq "done" })) {
     if ($excludeJobs -contains $j.id) { continue }
@@ -29,7 +31,11 @@ foreach ($j in ($idx.jobs | Where-Object { $_.status -eq "done" })) {
     $srt = Test-Path (Join-Path $jd "dub.srt")
     $ln  = Test-Path (Join-Path $jd "dub_loudnorm.mp3")
     $dub = Test-Path (Join-Path $jd "dub.mp3")
-    if (-not ($srt -and ($ln -or $dub))) { $broken += "$($j.id) srt=$srt ln=$ln dub=$dub" }
+    if (-not ($srt -and ($ln -or $dub))) {
+        $broken += "$($j.id) srt=$srt ln=$ln dub=$dub"
+    } else {
+        [void]$doneJobIds.Add([string]$j.id)
+    }
 }
 if ($broken.Count -gt 0) {
     Write-Host "!!! 中止：以下任务缺少成品，清理会丢内容 !!!" -ForegroundColor Red
@@ -37,10 +43,11 @@ if ($broken.Count -gt 0) {
     exit 1
 }
 
-# ---------- 收集待删 ----------
+# ---------- 收集待删（仅清理已确认成品齐全的 done 任务，不动 queued/waiting/error） ----------
 $targets = @()
 foreach ($d in (Get-ChildItem -LiteralPath $jobsRoot -Directory -Force)) {
     if ($excludeJobs -contains $d.Name) { continue }
+    if (-not $doneJobIds.Contains($d.Name)) { continue }
     $wh = Join-Path $d.FullName "work_output"
     if (-not (Test-Path -LiteralPath $wh)) { continue }
     foreach ($sub in $cacheSubdirs) {

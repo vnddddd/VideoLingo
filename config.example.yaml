@@ -55,7 +55,7 @@ whisper:
   whisperX_302_api_key: ''
   # ElevenLabs API key (experimental)
   elevenlabs_api_key: ''
-  # Soniox API key (async transcription, v4)
+  # Soniox API key (async transcription, stt-async-v6)
   soniox_api_key: ''
   # Whether to enable speaker diarization for Soniox
   soniox_diarize: false
@@ -164,9 +164,9 @@ soniox_tts:
   mode: 'preset'
   # Built-in voice name, or a cloned-voice UUID from the Soniox Console.
   # Every voice speaks all 60+ languages and keeps one identity across them.
-  #   Female: Maya, Nina, Emma, Claire, Grace, Mina
-  #   Male:   Daniel, Noah, Jack, Adrian, Owen, Kenji
-  voice: 'Maya'
+  #   Female: Nina, Emma, Grace, Mina (Maya/Claire were v1-only)
+  #   Male:   Daniel, Adrian, Owen, Kenji (Noah/Jack were v1-only)
+  voice: 'Nina'
   # BCP-47 code (zh / en / ja / ...). Leave empty to let Soniox detect from text.
   language: 'zh'
   # Baseline speaking rate, 0.7-1.3 (1.0 = normal). _10_gen_audio.py may raise it
@@ -230,7 +230,7 @@ sf_cosyvoice2:
 mimo_tts:
   # Subscription endpoint. SGP=Singapore cluster (recommended).
   # Alt: https://token-plan-cn.xiaomimimo.com/v1  (China cluster)
-  base_url: 'https://api1.oxoxo.cyou'
+  base_url: 'https://token-plan-sgp.xiaomimimo.com/v1'
   # Subscription token (form: tp-xxx)
   api_key: ''
   # One of: mimo-v2.5-tts / mimo-v2.5-tts-voicedesign / mimo-v2.5-tts-voiceclone
@@ -262,13 +262,8 @@ mimo_tts:
 # Both timbre (_long_ref.wav) and per-sentence emotion (refers/{n}.wav) are
 # supplied automatically; you only need to set base_url.
 indextts2:
-  base_url:
-  - https://73c1b601abe34601a7f4b65f19f0b40a--7860.ap-shanghai2.cloudstudio.club
-  - https://d0a532ec3256496aa84e10f007c2c8a2--7860.ap-shanghai2.cloudstudio.club
-  - https://afbeed0df8ea4dccbf2f5017a7047a4c--7860.ap-shanghai2.cloudstudio.club
-  - https://81546efadf324dc284b6251ec9bbd971--7860.ap-shanghai2.cloudstudio.club
-  - https://041661bbfec1445498529c50ee351adb--7860.ap-shanghai2.cloudstudio.club
-  - https://ee49ae09fb424ba5b0cff334a24fa556--7860.ap-shanghai2.cloudstudio.club
+  # Single URL string or a list of Gradio demo URLs for load balancing.
+  base_url: ''
   emo_weight: 0.65
 
 # Edge TTS configuration
