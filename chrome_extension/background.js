@@ -1,8 +1,11 @@
 const BRIDGE_ORIGIN = "http://127.0.0.1:8765";
 const POLL_ALARM = "videolingo-poll";
-const CONTENT_PROTOCOL_VERSION = 2;
+const CONTENT_PROTOCOL_VERSION = 3;
+const ACTIVE_POLL_INTERVAL_MS = 3000;
 const TAB_PREFS_STORAGE_KEY = "videolingoTabDubPrefs";
 const tabDubPrefs = new Map();
+const watchedJobIds = new Set();
+let activePollTimer = null;
 let tabPrefsLoaded = null;
 
 async function ensureTabPrefsLoaded() {
@@ -242,6 +245,56 @@ async function applyOverlayToTab(tabId, job) {
   });
 }
 
+async function syncMatchingTabsForJob(job) {
+  if (!job || job.status !== "done" || !job.video_id) {
+    return;
+  }
+  const tabs = await chrome.tabs.query({});
+  await Promise.allSettled(
+    tabs
+      .filter((tab) => tab.id && tab.url && videoIdFromUrl(tab.url) === job.video_id)
+      .map(async (tab) => {
+        if (await isDubDisabledForTab(tab.id, job.video_id)) {
+          await stopOverlayToTab(tab.id).catch(() => {});
+        } else {
+          await applyOverlayToTab(tab.id, job).catch(() => {});
+        }
+      })
+  );
+}
+
+function scheduleActiveJobPoll() {
+  if (activePollTimer || watchedJobIds.size === 0) {
+    return;
+  }
+  activePollTimer = setTimeout(async () => {
+    activePollTimer = null;
+    for (const jobId of Array.from(watchedJobIds)) {
+      try {
+        const job = await fetchJob(jobId);
+        if (!job || !["queued", "running"].includes(job.status)) {
+          watchedJobIds.delete(jobId);
+          if (job && job.status === "done") {
+            await syncMatchingTabsForJob(job);
+          }
+        }
+      } catch {
+        // Keep watching until the bridge responds or the alarm takes over.
+      }
+    }
+    if (watchedJobIds.size > 0) {
+      scheduleActiveJobPoll();
+    }
+  }, ACTIVE_POLL_INTERVAL_MS);
+}
+
+function watchActiveJob(job) {
+  if (job && job.id && ["queued", "running"].includes(job.status)) {
+    watchedJobIds.add(job.id);
+    scheduleActiveJobPoll();
+  }
+}
+
 async function syncTabWithCache(tabId, url) {
   const videoId = url ? videoIdFromUrl(url) : "";
   if (!tabId || !url || !videoId) {
@@ -267,12 +320,26 @@ async function syncTabWithCache(tabId, url) {
       await applyOverlayToTab(tabId, job).catch(() => {});
     }
   } else {
+    watchActiveJob(job);
     await stopOverlayToTab(tabId).catch(() => {});
   }
   return job;
 }
 
 async function syncActiveVideoTabs() {
+  // If Chrome restarted the MV3 service worker mid-job, resume fast polling
+  // for whatever job the bridge is currently processing.
+  try {
+    const response = await fetch(`${BRIDGE_ORIGIN}/health`, { cache: "no-store" });
+    if (response.ok) {
+      const body = await response.json().catch(() => ({}));
+      if (body?.active_job) {
+        watchActiveJob(body.active_job);
+      }
+    }
+  } catch {
+  }
+
   const tabs = await chrome.tabs.query({ active: true });
   await Promise.allSettled(
     tabs
@@ -316,6 +383,7 @@ async function startCurrentTabJob(tabId) {
     await setDubDisabledForTab(tab.id, videoIdFromUrl(tab.url), false);
     await applyOverlayToTab(tab.id, job).catch(() => {});
   } else {
+    watchActiveJob(job);
     await stopOverlayToTab(tab.id).catch(() => {});
   }
   return job;
@@ -329,6 +397,7 @@ async function pollCurrentTab(tabId) {
   let job = await jobForTab(tab);
   if (job && ["queued", "running"].includes(job.status)) {
     job = await fetchJob(job.id);
+    watchActiveJob(job);
   }
   if (job && job.status === "done" && tab.id) {
     const videoId = videoIdFromUrl(tab.url);
@@ -405,6 +474,26 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       sendResponse({ ok: true, job: null });
       return;
     }
+    if (message.type === "VIDEOLINGO_VIDEO_PLAYING") {
+      const tabId = sender.tab?.id;
+      const url = message.url || sender.tab?.url || "";
+      const videoId = url ? videoIdFromUrl(url) : "";
+      if (tabId && videoId) {
+        const lookup = await lookupUrl(url).catch(() => null);
+        const job = lookup?.job || null;
+        if (job && job.status === "done") {
+          if (!(await isDubDisabledForTab(tabId, videoId))) {
+            await applyOverlayToTab(tabId, job).catch(() => {});
+          }
+        } else if (job) {
+          watchActiveJob(job);
+        }
+        sendResponse({ ok: true, job });
+        return;
+      }
+      sendResponse({ ok: true, job: null });
+      return;
+    }
     if (message.type === "VIDEOLINGO_GET_STATE") {
       const tab = await activeTab();
       let job = null;
@@ -412,7 +501,15 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       if (tab && tab.url && isSupportedVideoUrl(tab.url)) {
         job = await jobForTab(tab).catch(() => null);
         if (job && job.status === "done") {
-          playbackMode = (await isDubDisabledForTab(tab.id, videoIdFromUrl(tab.url))) ? "original" : "dub";
+          const disabled = await isDubDisabledForTab(tab.id, videoIdFromUrl(tab.url));
+          playbackMode = disabled ? "original" : "dub";
+          if (!disabled) {
+            // Popup refresh() skips VIDEOLINGO_POLL once status flips to "done",
+            // so make sure the tab actually has the overlay attached here.
+            await applyOverlayToTab(tab.id, job).catch(() => {});
+          }
+        } else if (job) {
+          watchActiveJob(job);
         }
       }
       sendResponse({ ok: true, tab, job, playbackMode });

@@ -25,7 +25,10 @@ console = Console()
 
 TEMP_FILE_TEMPLATE = f"{_AUDIO_TMP_DIR}/{{}}_temp.wav"
 OUTPUT_FILE_TEMPLATE = f"{_AUDIO_SEGS_DIR}/{{}}.wav"
-WARMUP_SIZE = 5
+# Warm up 1 row serially to validate credentials, load VAD, and register any
+# cloned voice before fanning out across tts_max_workers. Using 5 rows used to
+# serialize half of a short video and add ~15-25s of idle wait.
+WARMUP_SIZE = 1
 SAFE_TIMELINE_OVERRUN_SECONDS = 1.0
 # Length of the silent clip that replaces a line whose TTS never came back at a
 # speakable length. Kept at the minimum segment so the chunk still fits.

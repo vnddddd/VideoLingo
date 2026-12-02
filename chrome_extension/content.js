@@ -1,5 +1,5 @@
 (() => {
-  const CONTENT_PROTOCOL_VERSION = 2;
+  const CONTENT_PROTOCOL_VERSION = 3;
   if (window.__videolingoContentProtocolVersion === CONTENT_PROTOCOL_VERSION) {
     return;
   }
@@ -40,6 +40,7 @@
     urlWatchCleanups: [],
     resizeObserver: null,
     lastUrl: location.href,
+    lastPlaySyncMs: 0,
     subtitleOffset: readSubtitleOffset(),
     lastPlayError: null
   };
@@ -53,12 +54,46 @@
     detail: { instanceId: INSTANCE_ID }
   }));
 
+  function pickPreferredVideo(candidates) {
+    let fallback = null;
+    for (const candidate of candidates) {
+      if (!candidate || !candidate.isConnected) {
+        continue;
+      }
+      if (!fallback) {
+        fallback = candidate;
+      }
+      const rect = candidate.getBoundingClientRect();
+      const visible = rect.width > 0 && rect.height > 0;
+      if (visible && (!candidate.paused || candidate.currentSrc || candidate.readyState > 0)) {
+        return candidate;
+      }
+    }
+    for (const candidate of candidates) {
+      if (!candidate || !candidate.isConnected) {
+        continue;
+      }
+      const rect = candidate.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) {
+        return candidate;
+      }
+    }
+    return fallback;
+  }
+
   function findVideo() {
+    // YouTube Shorts keeps adjacent reels in the DOM; target the active reel first.
+    const activeShort = document.querySelector(
+      "ytd-reel-video-renderer[is-active] video.html5-main-video, ytd-reel-video-renderer[is-active] video"
+    );
+    if (activeShort) {
+      return activeShort;
+    }
     // Bilibili pages also carry small hover-preview <video>s in the
     // recommendation list, so the main player has to be picked explicitly.
-    return document.querySelector("video.html5-main-video")
-      || document.querySelector(".bpx-player-video-wrap video, .bpx-player-video-wrap bwp-video")
-      || document.querySelector("video");
+    return pickPreferredVideo(document.querySelectorAll("video.html5-main-video"))
+      || pickPreferredVideo(document.querySelectorAll(".bpx-player-video-wrap video, .bpx-player-video-wrap bwp-video"))
+      || pickPreferredVideo(document.querySelectorAll("video"));
   }
 
   function parseTime(value) {
@@ -389,6 +424,13 @@
     if (!video || !audio) {
       return;
     }
+    if (!video.isConnected) {
+      // Player DOM was replaced (e.g. SPA navigation or ad transition); tear down
+      // the stale binding and ask the background worker to re-attach cleanly.
+      stopCurrentOverlay({ restoreOriginal: false });
+      requestPlaySync(true);
+      return;
+    }
 
     if (scanDom) {
       removeForeignDubAudios(audio);
@@ -633,11 +675,21 @@
 
     STATE.jobId = message.jobId;
     STATE.video = video;
-    const subtitleText = await fetchText(message.subtitleUrl);
-    if (overlayVersion !== STATE.overlayVersion) {
-      return;
+    let subtitleText;
+    let audioObjectUrl;
+    try {
+      subtitleText = await fetchText(message.subtitleUrl);
+      if (overlayVersion !== STATE.overlayVersion) {
+        return;
+      }
+      audioObjectUrl = await fetchBlobUrl(message.audioUrl);
+    } catch (error) {
+      if (overlayVersion === STATE.overlayVersion) {
+        STATE.jobId = null;
+        STATE.video = null;
+      }
+      throw error;
     }
-    const audioObjectUrl = await fetchBlobUrl(message.audioUrl);
     if (overlayVersion !== STATE.overlayVersion) {
       URL.revokeObjectURL(audioObjectUrl);
       return;
@@ -674,6 +726,11 @@
     addListener(video, "playing", markVideoReady);
     addListener(video, "canplay", markVideoReady);
     addListener(video, "canplaythrough", markVideoReady);
+    addListener(video, "timeupdate", () => {
+      if (STATE.videoWaiting || (STATE.audio && STATE.audio.paused && !video.paused)) {
+        markVideoReady();
+      }
+    });
     addListener(video, "ratechange", () => syncAudio(false));
     addListener(video, "volumechange", enforceOriginalMuted);
     addListener(document, "play", enforceOriginalMutedOnMediaEvent, true);
@@ -733,13 +790,41 @@
     }).catch(() => {});
   }
 
+  function requestPlaySync(force = false) {
+    if (!STATE.active || STATE.audio) {
+      return;
+    }
+    const now = performance.now();
+    if (!force && now - STATE.lastPlaySyncMs < 2000) {
+      return;
+    }
+    STATE.lastPlaySyncMs = now;
+    chrome.runtime.sendMessage({
+      type: "VIDEOLINGO_VIDEO_PLAYING",
+      url: location.href
+    }).catch(() => {});
+  }
+
+  function handleDocumentMediaPlay(event) {
+    if (!STATE.active || STATE.audio) {
+      return;
+    }
+    if (event.target && event.target.tagName === "VIDEO") {
+      requestPlaySync(false);
+    }
+  }
+
   function watchUrlChanges() {
     STATE.urlWatchTimer = setInterval(notifyUrlChanged, 1000);
     window.addEventListener("yt-navigate-finish", notifyUrlChanged);
     window.addEventListener("popstate", notifyUrlChanged);
+    document.addEventListener("play", handleDocumentMediaPlay, true);
+    document.addEventListener("playing", handleDocumentMediaPlay, true);
     STATE.urlWatchCleanups.push(() => {
       window.removeEventListener("yt-navigate-finish", notifyUrlChanged);
       window.removeEventListener("popstate", notifyUrlChanged);
+      document.removeEventListener("play", handleDocumentMediaPlay, true);
+      document.removeEventListener("playing", handleDocumentMediaPlay, true);
     });
 
     const originalPushState = history.pushState;
