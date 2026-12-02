@@ -7,14 +7,19 @@ from core.utils import *
 console = Console()
 
 def valid_translate_result(result: dict, required_keys: list, required_sub_keys: list):
+    if not isinstance(result, dict):
+        return {"status": "error", "message": f"Expected JSON object, got {type(result).__name__}"}
     # Check for the required key
     if not all(key in result for key in required_keys):
         return {"status": "error", "message": f"Missing required key(s): {', '.join(set(required_keys) - set(result.keys()))}"}
-    
+
     # Check for required sub-keys in all items
-    for key in result:
-        if not all(sub_key in result[key] for sub_key in required_sub_keys):
-            return {"status": "error", "message": f"Missing required sub-key(s) in item {key}: {', '.join(set(required_sub_keys) - set(result[key].keys()))}"}
+    for key in required_keys:
+        item = result[key]
+        if not isinstance(item, dict):
+            return {"status": "error", "message": f"Item {key} must be an object"}
+        if not all(sub_key in item and item[sub_key] is not None for sub_key in required_sub_keys):
+            return {"status": "error", "message": f"Missing required sub-key(s) in item {key}: {', '.join(set(required_sub_keys) - set(item.keys()))}"}
 
     return {"status": "success", "message": "Translation completed"}
 
@@ -39,45 +44,49 @@ def translate_lines(lines, previous_content_prompt, after_cotent_prompt, things_
         raise ValueError(f'[red]❌ {step_name.capitalize()} translation of block {index} failed after 3 retries. Please check `output/gpt_log/error.json` for more details.[/red]')
 
     ## Step 1: Faithful to the Original Text
+    line_list = lines.split('\n')
+    ordered_keys = [str(i) for i in range(1, len(line_list) + 1)]
     prompt1 = get_prompt_faithfulness(lines, shared_prompt)
-    faith_result = retry_translation(prompt1, len(lines.split('\n')), 'faithfulness')
+    faith_result = retry_translation(prompt1, len(line_list), 'faithfulness')
 
-    for i in faith_result:
-        faith_result[i]["direct"] = faith_result[i]["direct"].replace('\n', ' ')
+    for key in ordered_keys:
+        faith_result[key]["direct"] = str(faith_result[key]["direct"]).replace('\n', ' ')
 
     # If reflect_translate is False or not set, use faithful translation directly
     reflect_translate = load_key('reflect_translate')
     if not reflect_translate:
         # If reflect_translate is False or not set, use faithful translation directly
-        translate_result = "\n".join([faith_result[i]["direct"].strip() for i in faith_result])
-        
+        translate_result = "\n".join([faith_result[key]["direct"].strip() for key in ordered_keys])
+
         table = Table(title="Translation Results", show_header=False, box=box.ROUNDED)
         table.add_column("Translations", style="bold")
-        for i, key in enumerate(faith_result):
-            table.add_row(f"[cyan]Origin:  {faith_result[key]['origin']}[/cyan]")
+        for i, key in enumerate(ordered_keys):
+            origin_val = faith_result[key].get('origin', line_list[i])
+            table.add_row(f"[cyan]Origin:  {origin_val}[/cyan]")
             table.add_row(f"[magenta]Direct:  {faith_result[key]['direct']}[/magenta]")
-            if i < len(faith_result) - 1:
+            if i < len(ordered_keys) - 1:
                 table.add_row("[yellow]" + "-" * 50 + "[/yellow]")
-        
+
         console.print(table)
         return translate_result, lines
 
-    ## Step 2: Express Smoothly  
+    ## Step 2: Express Smoothly
     prompt2 = get_prompt_expressiveness(faith_result, lines, shared_prompt)
-    express_result = retry_translation(prompt2, len(lines.split('\n')), 'expressiveness')
+    express_result = retry_translation(prompt2, len(line_list), 'expressiveness')
 
     table = Table(title="Translation Results", show_header=False, box=box.ROUNDED)
     table.add_column("Translations", style="bold")
-    for i, key in enumerate(express_result):
-        table.add_row(f"[cyan]Origin:  {faith_result[key]['origin']}[/cyan]")
+    for i, key in enumerate(ordered_keys):
+        origin_val = faith_result[key].get('origin', line_list[i])
+        table.add_row(f"[cyan]Origin:  {origin_val}[/cyan]")
         table.add_row(f"[magenta]Direct:  {faith_result[key]['direct']}[/magenta]")
         table.add_row(f"[green]Free:    {express_result[key]['free']}[/green]")
-        if i < len(express_result) - 1:
+        if i < len(ordered_keys) - 1:
             table.add_row("[yellow]" + "-" * 50 + "[/yellow]")
 
     console.print(table)
 
-    translate_result = "\n".join([express_result[i]["free"].replace('\n', ' ').strip() for i in express_result])
+    translate_result = "\n".join([str(express_result[key]["free"]).replace('\n', ' ').strip() for key in ordered_keys])
 
     if len(lines.split('\n')) != len(translate_result.split('\n')):
         console.print(Panel(f'[red]❌ Translation of block {index} failed, Length Mismatch, Please check `output/gpt_log/translate_expressiveness.json`[/red]'))

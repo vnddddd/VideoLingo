@@ -32,17 +32,22 @@ def calc_len(text: str) -> float:
 
 def align_subs(src_sub: str, tr_sub: str, src_part: str) -> Tuple[List[str], List[str], str]:
     align_prompt = get_align_prompt(src_sub, tr_sub, src_part)
-    
+    src_parts = src_part.split('\n')
+
     def valid_align(response_data):
-        if 'align' not in response_data:
+        if not isinstance(response_data, dict) or 'align' not in response_data:
             return {"status": "error", "message": "Missing required key: `align`"}
-        if len(response_data['align']) < 2:
-            return {"status": "error", "message": "Align does not contain more than 1 part as expected!"}
+        align_list = response_data['align']
+        if not isinstance(align_list, list) or len(align_list) != len(src_parts):
+            return {"status": "error", "message": f"Align length mismatch: expected {len(src_parts)}, got {len(align_list) if isinstance(align_list, list) else type(align_list).__name__}"}
+        for idx, item in enumerate(align_list):
+            key = f'target_part_{idx+1}'
+            if not isinstance(item, dict) or key not in item or item[key] is None:
+                return {"status": "error", "message": f"Missing required key `{key}` in align item {idx}"}
         return {"status": "success", "message": "Align completed"}
     parsed = ask_gpt(align_prompt, resp_type='json', valid_def=valid_align, log_title='align_subs')
     align_data = parsed['align']
-    src_parts = src_part.split('\n')
-    tr_parts = [item[f'target_part_{i+1}'].strip() for i, item in enumerate(align_data)]
+    tr_parts = [str(item[f'target_part_{i+1}']).strip() for i, item in enumerate(align_data)]
     
     whisper_language = load_key("whisper.language")
     language = load_key("whisper.detected_language") if whisper_language == 'auto' else whisper_language
@@ -94,7 +99,7 @@ def split_align_subs(src_lines: List[str], tr_lines: List[str], speaker_lines: L
             spk_lines[i] = [spk_lines[i]] * len(src_parts)
     
     with concurrent.futures.ThreadPoolExecutor(max_workers=load_positive_int("api.max_workers", fallback_key="max_workers", default=1)) as executor:
-        executor.map(process, to_split)
+        list(executor.map(process, to_split))
     
     # Flatten `src_lines` and `tr_lines`
     src_lines = [item for sublist in src_lines for item in (sublist if isinstance(sublist, list) else [sublist])]
@@ -123,9 +128,9 @@ def split_for_sub_main():
     for attempt in range(3):  # 多次切割
         console.print(Panel(f"🔄 Split attempt {attempt + 1}", expand=False))
         if has_speakers:
-            split_src, split_trans, remerged, split_spk = split_align_subs(src.copy(), trans, spk)
+            split_src, split_trans, remerged, split_spk = split_align_subs(src.copy(), trans.copy(), spk)
         else:
-            split_src, split_trans, remerged = split_align_subs(src.copy(), trans)
+            split_src, split_trans, remerged = split_align_subs(src.copy(), trans.copy())
         
         # 检查是否所有字幕都符合长度要求
         if all(len(s) <= MAX_SUB_LENGTH for s in split_src) and \

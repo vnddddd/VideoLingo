@@ -46,7 +46,7 @@ def gpt_sovits_tts(text, text_lang, save_path, ref_audio_path, prompt_lang, prom
             rprint(f"[bold green]Audio saved successfully:[/bold green] {full_save_path}")
         return True
 
-    response = requests.post('http://127.0.0.1:9880/tts', json=payload)
+    response = requests.post('http://127.0.0.1:9880/tts', json=payload, timeout=load_timeout("tts", 60))
     if response.status_code == 200:
         return save_audio(response, save_path, current_dir)
     else:
@@ -110,7 +110,9 @@ def gpt_sovits_tts_for_videolingo(text, save_as, number, task_df, voice_cfg=None
     if not success and REFER_MODE == 3:
         rprint(f"[bold red]TTS request failed, switching back to mode 2 and retrying[/bold red]")
         ref_audio_path = current_dir / "output/audio/refers/1.wav"
-        gpt_sovits_tts(text, TARGET_LANGUAGE, save_as, ref_audio_path, prompt_lang, prompt_text)
+        success = gpt_sovits_tts(text, TARGET_LANGUAGE, save_as, ref_audio_path, prompt_lang, prompt_text)
+    if not success:
+        raise RuntimeError("GPT-SoVITS TTS request failed")
 
 
 def find_and_check_config_path(dubbing_character):
@@ -152,34 +154,33 @@ def start_gpt_sovits_server():
     # Find and check config path
     gpt_sovits_dir, config_path = find_and_check_config_path(load_key("gpt_sovits.character"))
 
-    # Change to the GPT-SoVITS-v2 directory
+    # Change to the GPT-SoVITS-v2 directory and always restore cwd afterwards.
     os.chdir(gpt_sovits_dir)
-
-    # Start the GPT-SoVITS server
-    if sys.platform == "win32":
-        cmd = [
-            "runtime\\python.exe",
-            "api_v2.py",
-            "-a", "127.0.0.1",
-            "-p", "9880",
-            "-c", str(config_path)
-        ]
-        # Open the command in a new window on Windows
-        process = subprocess.Popen(cmd, creationflags=subprocess.CREATE_NEW_CONSOLE)
-    elif sys.platform == "darwin":  # macOS
-        print("Please manually start the GPT-SoVITS server at http://127.0.0.1:9880, refer to api_v2.py.")
-        while True:
-            user_input = input("Have you started the server? (y/n): ").lower()
-            if user_input == 'y':
-                process = None
-                break
-            elif user_input == 'n':
-                raise Exception("Please start the server before continuing.")
-    else:
-        raise OSError("Unsupported operating system. Only Windows and macOS are supported.")
-
-    # Change back to the original directory
-    os.chdir(current_dir)
+    try:
+        # Start the GPT-SoVITS server
+        if sys.platform == "win32":
+            cmd = [
+                "runtime\\python.exe",
+                "api_v2.py",
+                "-a", "127.0.0.1",
+                "-p", "9880",
+                "-c", str(config_path)
+            ]
+            # Open the command in a new window on Windows
+            process = subprocess.Popen(cmd, creationflags=subprocess.CREATE_NEW_CONSOLE)
+        elif sys.platform == "darwin":  # macOS
+            print("Please manually start the GPT-SoVITS server at http://127.0.0.1:9880, refer to api_v2.py.")
+            while True:
+                user_input = input("Have you started the server? (y/n): ").lower()
+                if user_input == 'y':
+                    process = None
+                    break
+                elif user_input == 'n':
+                    raise Exception("Please start the server before continuing.")
+        else:
+            raise OSError("Unsupported operating system. Only Windows and macOS are supported.")
+    finally:
+        os.chdir(current_dir)
 
     # Wait for the server to start (max 30 seconds)
     start_time = time.time()

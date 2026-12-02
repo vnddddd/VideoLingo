@@ -42,6 +42,7 @@ TTS_RESCAN_BAD_ON_RESUME = True
 
 # Lazy-initialized singleton (loading g2p_en is slow)
 _TTS_ESTIMATOR = None
+_ESTIMATOR_LOCK = threading.Lock()
 
 
 class BadTTSAudioError(Exception):
@@ -163,7 +164,9 @@ def tts_main(text, save_as, number, task_df, speaker_id=None, speed=None):
     # always means the model held a vowel / slowed down / looped mid-utterance.
     global _TTS_ESTIMATOR
     if _TTS_ESTIMATOR is None:
-        _TTS_ESTIMATOR = init_estimator()
+        with _ESTIMATOR_LOCK:
+            if _TTS_ESTIMATOR is None:
+                _TTS_ESTIMATOR = init_estimator()
     expected_dur = max(TTS_BAD_DUR_MIN_EXPECTED, estimate_duration(text, _TTS_ESTIMATOR))
     bad_threshold = expected_dur * TTS_BAD_DUR_RATIO
 
@@ -232,10 +235,12 @@ def tts_main(text, save_as, number, task_df, speaker_id=None, speed=None):
                 print("Asking GPT to correct text...")
                 try:
                     correct_text = ask_gpt(get_correct_text_prompt(text), resp_type="json", log_title='tts_correct_text')
-                    text = correct_text['text']
-                    # Recompute expected duration after GPT rewrite (length may differ)
-                    expected_dur = max(TTS_BAD_DUR_MIN_EXPECTED, estimate_duration(text, _TTS_ESTIMATOR))
-                    bad_threshold = expected_dur * TTS_BAD_DUR_RATIO
+                    rewritten = str(correct_text.get('text') or '').strip() if isinstance(correct_text, dict) else ''
+                    if rewritten:
+                        text = rewritten
+                        # Recompute expected duration after GPT rewrite (length may differ)
+                        expected_dur = max(TTS_BAD_DUR_MIN_EXPECTED, estimate_duration(text, _TTS_ESTIMATOR))
+                        bad_threshold = expected_dur * TTS_BAD_DUR_RATIO
                 except Exception as ge:
                     print(f"GPT correction failed: {ge}; using original text for last attempt")
             if TTS_METHOD == 'openai_tts':
@@ -266,6 +271,11 @@ def tts_main(text, save_as, number, task_df, speaker_id=None, speed=None):
                 mimo_tts_for_videolingo(text, save_as, number, task_df, voice_cfg=voice_cfg)
             elif TTS_METHOD == 'indextts2':
                 indextts2_tts_for_videolingo(text, save_as, number, task_df, voice_cfg=voice_cfg)
+            else:
+                raise ValueError(f"Unsupported tts_method: {TTS_METHOD!r}")
+
+            if not os.path.exists(save_as):
+                raise RuntimeError(f"TTS backend '{TTS_METHOD}' did not produce audio file: {save_as}")
                 
             # Check generated audio duration on the raw backend output.
             # Bad-quality detection must run before any VAD compaction; otherwise
@@ -343,6 +353,13 @@ def tts_main(text, save_as, number, task_df, speaker_id=None, speed=None):
             # would only burn more API calls on a line the model cannot speak.
             raise
         except Exception as e:
+            if os.path.exists(save_as):
+                try:
+                    os.remove(save_as)
+                except OSError:
+                    pass
+            if isinstance(e, ValueError) and str(e).startswith("Unsupported tts_method:"):
+                raise
             if attempt == max_retries - 1:
-                raise Exception(f"Failed to generate audio after {max_retries} attempts: {str(e)}")
+                raise Exception(f"Failed to generate audio after {max_retries} attempts: {str(e)}") from e
             print(f"Attempt {attempt + 1} failed: {type(e).__name__}: {str(e)[:300]}, retrying...")

@@ -33,6 +33,7 @@ from translations.translations import translate as t
 _NS = "_sp_picker_"                       # session_state key namespace
 _K_MODE = _NS + "mode__"                  # per-speaker selected mode key prefix
 _K_VOICE = _NS + "voice__"                # per-speaker fixed-voice input prefix
+_K_QWEN3_VOICE = _NS + "qwen3_voice__"    # per-speaker qwen3 selectbox prefix
 _K_MIMO_VOICE_DESCRIPTION = _NS + "mimo_voice_description__"
 
 _MODE_FIXED = "fixed"
@@ -188,7 +189,7 @@ def _render_speaker_rows(manifest: List[Dict]) -> tuple[Dict[str, Dict], bool]:
                 entry_pick["voice"] = voice
 
             elif mode == _MODE_QWEN3_TTS:
-                voice_key = _K_VOICE + speaker_id
+                voice_key = _K_QWEN3_VOICE + speaker_id
                 voice_options = list(_QWEN3_VOICES.keys())
                 voice = st.selectbox(
                     t("Qwen3 TTS Voice"),

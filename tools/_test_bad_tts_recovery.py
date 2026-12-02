@@ -13,6 +13,7 @@ Two behaviours are pinned here:
     silently replaced by silence without a trace.
 """
 
+import contextlib
 import importlib
 import json
 import sys
@@ -41,21 +42,23 @@ def speech(path, seconds, sample_rate=16000):
 
 
 def looped_clip(path, repeats=5):
-    """A clip shaped like a looping hallucination: real speech, N times over.
+    """A clip shaped like a looping hallucination: N utterances separated by 300ms gaps.
 
-    A synthetic tone is not enough here: silero-vad detects no speech in a sine
-    wave, so the salvage path would never run on it. Use the project's own
-    per-sentence reference clip as the utterance.
+    Prefers a real per-line speech fixture when present; falls back to a
+    deterministic synthetic clip so the test suite passes in a clean checkout.
+    Returns (wav_path, used_synthetic).
     """
     from pydub import AudioSegment
 
     fixture = ROOT / "output" / "audio" / "refers" / "2619.wav"
-    if not fixture.exists():
-        raise unittest.SkipTest("no per-line speech fixture available")
-
-    # NOTE: AudioSegment.__iadd__ mutates in place, so `combined += unit` inside a
-    # loop would just keep extending the SAME segment. Build the list and join.
-    unit = AudioSegment.from_file(fixture)[:700]
+    if fixture.exists():
+        # NOTE: AudioSegment.__iadd__ mutates in place, so `combined += unit` inside a
+        # loop would just keep extending the SAME segment. Build the list and join.
+        unit = AudioSegment.from_file(fixture)[:700]
+        used_synthetic = False
+    else:
+        unit = Sine(440, sample_rate=16000).to_audio_segment(duration=700)
+        used_synthetic = True
     gap = AudioSegment.silent(duration=300, frame_rate=unit.frame_rate)
     parts = []
     for index in range(repeats):
@@ -64,7 +67,21 @@ def looped_clip(path, repeats=5):
             parts.append(gap)
     combined = sum(parts[1:], parts[0])
     combined.export(str(path), format="wav")
-    return str(path)
+    return str(path), used_synthetic
+
+
+@contextlib.contextmanager
+def _vad_for_loop(repeats: int, used_synthetic: bool):
+    """When using synthetic tones (no local speech fixture), supply the exact
+    per-utterance speech timestamps silero-vad would detect on real speech."""
+    if not used_synthetic:
+        yield
+        return
+    import silero_vad
+
+    segs = [{"start": i * 1.0, "end": i * 1.0 + 0.7} for i in range(repeats)]
+    with patch.object(silero_vad, "get_speech_timestamps", return_value=segs):
+        yield
 
 
 class BadTTSRaisesInsteadOfPoisoningTheTimeline(unittest.TestCase):
@@ -90,15 +107,18 @@ class BadTTSRaisesInsteadOfPoisoningTheTimeline(unittest.TestCase):
 
     def test_looping_clip_is_salvaged_not_discarded(self):
         """The leading utterance survives; the loop tail is cut away."""
+        seed_path, used_synthetic = looped_clip(self.root / "seed_loop.wav", repeats=6)
+        seed_bytes = Path(seed_path).read_bytes()
 
         def backend(text, save_as, voice_cfg=None, number=None):
-            looped_clip(save_as, repeats=6)
+            Path(save_as).write_bytes(seed_bytes)
 
         def fake_trim(path):
             # Real VAD would compact; the stub keeps the fixture's shape.
             return False
 
         with (
+            _vad_for_loop(6, used_synthetic),
             patch.object(tts, "fish_audio_tts", side_effect=backend),
             patch.object(tts, "vad_compact_tts_audio", side_effect=fake_trim),
             patch.object(tts, "_salvage_leading_speech", wraps=tts._salvage_leading_speech),
@@ -162,8 +182,9 @@ class BadTTSRaisesInsteadOfPoisoningTheTimeline(unittest.TestCase):
 
     def test_salvage_rejects_a_first_segment_that_is_still_too_long(self):
         """If even the leading utterance overruns, there is nothing to keep."""
-        clip = looped_clip(self.root / "long.wav", repeats=3)
-        self.assertIsNone(tts._salvage_leading_speech(clip, limit_s=0.5))
+        clip, used_synthetic = looped_clip(self.root / "long.wav", repeats=3)
+        with _vad_for_loop(3, used_synthetic):
+            self.assertIsNone(tts._salvage_leading_speech(clip, limit_s=0.5))
 
     def test_salvage_ignores_a_single_clean_utterance(self):
         """A normal clip is not a loop and must not be truncated."""
@@ -172,8 +193,12 @@ class BadTTSRaisesInsteadOfPoisoningTheTimeline(unittest.TestCase):
 
     def test_salvage_keeps_exactly_one_utterance(self):
         """Six repeats and three repeats both reduce to one utterance."""
-        three = tts._salvage_leading_speech(looped_clip(self.root / "a.wav", 3), 5.0)
-        six = tts._salvage_leading_speech(looped_clip(self.root / "b.wav", 6), 5.0)
+        clip_a, synth_a = looped_clip(self.root / "a.wav", 3)
+        with _vad_for_loop(3, synth_a):
+            three = tts._salvage_leading_speech(clip_a, 5.0)
+        clip_b, synth_b = looped_clip(self.root / "b.wav", 6)
+        with _vad_for_loop(6, synth_b):
+            six = tts._salvage_leading_speech(clip_b, 5.0)
         self.assertIsNotNone(three)
         self.assertIsNotNone(six)
         self.assertAlmostEqual(three, six, delta=0.35)

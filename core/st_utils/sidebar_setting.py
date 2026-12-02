@@ -308,6 +308,7 @@ def page_setting():
         c1, c2 = st.columns(2)
         with c1:
             langs = {
+                "🌐 Auto": "auto",
                 "🇺🇸 English": "en",
                 "🇨🇳 简体中文": "zh",
                 "🇪🇸 Español": "es",
@@ -317,12 +318,15 @@ def page_setting():
                 "🇮🇹 Italiano": "it",
                 "🇯🇵 日本語": "ja",
             }
+            lang_values = list(langs.values())
+            current_lang = load_key("whisper.language")
+            lang_index = lang_values.index(current_lang) if current_lang in lang_values else 0
             lang = st.selectbox(
                 t("Recog Lang"),
                 options=list(langs.keys()),
-                index=list(langs.values()).index(load_key("whisper.language")),
+                index=lang_index,
             )
-            if langs[lang] != load_key("whisper.language"):
+            if langs[lang] != current_lang:
                 update_key("whisper.language", langs[lang])
                 st.rerun()
 
@@ -380,6 +384,12 @@ def page_setting():
             st.rerun()
         elif ms_supported and multi_speaker_enabled != ms_current:
             update_key("multi_speaker_enabled", multi_speaker_enabled)
+            if multi_speaker_enabled and runtime == "soniox":
+                try:
+                    if not load_key("whisper.soniox_diarize"):
+                        update_key("whisper.soniox_diarize", True)
+                except KeyError:
+                    pass
             st.rerun()
         if not ms_supported:
             st.markdown(

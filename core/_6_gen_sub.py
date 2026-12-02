@@ -23,6 +23,7 @@ AUDIO_SUBTITLE_OUTPUT_CONFIGS = [
 def convert_to_srt_format(start_time, end_time):
     """Convert time (in seconds) to the format: hours:minutes:seconds,milliseconds"""
     def seconds_to_hmsm(seconds):
+        seconds = max(0.0, float(seconds))
         hours = int(seconds // 3600)
         minutes = int((seconds % 3600) // 60)
         seconds = seconds % 60
@@ -73,9 +74,17 @@ def get_sentence_timestamps(df_words, df_sentences):
     
     current_pos = 0
     for idx, sentence in df_sentences['Source'].items():
-        clean_sentence = remove_punctuation(sentence.lower()).replace(" ", "")
+        clean_sentence = remove_punctuation(str(sentence).lower()).replace(" ", "")
         sentence_len = len(clean_sentence)
-        
+
+        if sentence_len == 0:
+            # Punctuation-only line: anchor to previous sentence end or first word
+            fallback_idx = position_to_word_idx.get(current_pos, position_to_word_idx.get(max(0, current_pos - 1), 0))
+            fallback_t = time_stamp_list[-1][1] if time_stamp_list else float(df_words['start'].iloc[fallback_idx])
+            time_stamp_list.append((fallback_t, fallback_t))
+            word_idx_list.append((fallback_idx, fallback_idx))
+            continue
+
         match_found = False
         while current_pos <= len(full_words_str) - sentence_len:
             if full_words_str[current_pos:current_pos+sentence_len] == clean_sentence:
@@ -105,11 +114,6 @@ def get_sentence_timestamps(df_words, df_sentences):
 def align_timestamp(df_text, df_translate, subtitle_output_configs: list, output_dir: str, for_display: bool = True):
     """Align timestamps and add a new timestamp column to df_translate"""
     df_trans_time = df_translate.copy()
-
-    # Assign an ID to each word in df_text['text'] and create a new DataFrame
-    words = df_text['text'].str.split(expand=True).stack().reset_index(level=1, drop=True).reset_index()
-    words.columns = ['id', 'word']
-    words['id'] = words['id'].astype(int)
 
     # Process timestamps ⏰
     time_stamp_list, word_idx_list = get_sentence_timestamps(df_text, df_translate)
@@ -146,11 +150,19 @@ def align_timestamp(df_text, df_translate, subtitle_output_configs: list, output
 
     # Polish subtitles: replace punctuation in Translation if for_display
     if for_display:
-        df_trans_time['Translation'] = df_trans_time['Translation'].apply(lambda x: re.sub(r'[，。]', ' ', x).strip())
+        df_trans_time['Translation'] = df_trans_time['Translation'].apply(
+            lambda x: '' if pd.isna(x) else re.sub(r'[，。]', ' ', str(x)).strip()
+        )
 
     # Output subtitles 📜
+    def _cell_text(val):
+        return '' if pd.isna(val) else str(val).strip()
+
     def generate_subtitle_string(df, columns):
-        return ''.join([f"{i+1}\n{row['timestamp']}\n{row[columns[0]].strip()}\n{row[columns[1]].strip() if len(columns) > 1 else ''}\n\n" for i, row in df.iterrows()]).strip()
+        return ''.join([
+            f"{i+1}\n{row['timestamp']}\n{_cell_text(row[columns[0]])}\n{_cell_text(row[columns[1]]) if len(columns) > 1 else ''}\n\n"
+            for i, row in df.iterrows()
+        ]).strip()
 
     if output_dir:
         os.makedirs(output_dir, exist_ok=True)

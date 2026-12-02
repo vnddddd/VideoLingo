@@ -35,6 +35,7 @@ is a no-op. Pass ``force=True`` to rebuild.
 from __future__ import annotations
 
 import os
+import threading
 from pathlib import Path
 from typing import Optional
 
@@ -52,6 +53,17 @@ LONG_REF_PATH = _REFERS_DIR / "_long_ref.wav"
 # enough to tolerate short videos while still catching corruption.
 _HEALTH_DURATION_RATIO = 0.6
 _HEALTH_MIN_SECONDS = 8.0
+
+_LONG_REF_LOCK = threading.Lock()
+_BUILT_FOR_CHUNKS_SIG = None
+
+
+def _chunks_signature() -> Optional[tuple]:
+    try:
+        st = os.stat(_2_CLEANED_CHUNKS)
+        return (os.path.abspath(_2_CLEANED_CHUNKS), st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
 
 
 def _safe_load_key(key: str, default):
@@ -82,77 +94,91 @@ def ensure_long_ref(force: bool = False) -> Path:
     back; if the merged reference cannot be built the user wants to see the
     error and decide.
     """
+    global _BUILT_FOR_CHUNKS_SIG
     target_seconds = float(_safe_load_key(
         "mimo_tts.single_speaker_merged_ref_target_seconds", 22.0))
     max_clips = int(_safe_load_key(
         "mimo_tts.single_speaker_merged_ref_max_clips", 8))
 
-    if not force and _is_healthy(LONG_REF_PATH, target_seconds):
-        return LONG_REF_PATH
+    with _LONG_REF_LOCK:
+        cur_sig = _chunks_signature()
+        if not force and LONG_REF_PATH.exists() and LONG_REF_PATH.stat().st_size > 0:
+            if _is_healthy(LONG_REF_PATH, target_seconds) or (
+                cur_sig is not None and _BUILT_FOR_CHUNKS_SIG == cur_sig
+            ):
+                return LONG_REF_PATH
 
-    # Lazy import: _3_speaker_preview pulls in a lot (rich, pyannote helpers).
-    from core._3_speaker_preview import _collect_clips, _source_audio_path
+        # Lazy import: _3_speaker_preview pulls in a lot (rich, pyannote helpers).
+        from core._3_speaker_preview import _collect_clips, _source_audio_path
 
-    src = _source_audio_path()
-    if not src or not os.path.exists(src):
-        # Trigger demucs/raw extraction the same way _9_refer_audio does.
-        # Any exception from extract_refer_audio_main propagates intentionally.
-        from core._9_refer_audio import extract_refer_audio_main
-        extract_refer_audio_main()
         src = _source_audio_path()
         if not src or not os.path.exists(src):
+            # Trigger demucs/raw extraction the same way _9_refer_audio does.
+            # Any exception from extract_refer_audio_main propagates intentionally.
+            from core._9_refer_audio import extract_refer_audio_main
+            extract_refer_audio_main()
+            src = _source_audio_path()
+            if not src or not os.path.exists(src):
+                raise FileNotFoundError(
+                    "long-ref: source audio not available even after "
+                    "extract_refer_audio_main(); expected vocal.mp3 or raw.mp3 "
+                    "under output/audio/"
+                )
+
+        if not os.path.exists(_2_CLEANED_CHUNKS):
             raise FileNotFoundError(
-                "long-ref: source audio not available even after "
-                "extract_refer_audio_main(); expected vocal.mp3 or raw.mp3 "
-                "under output/audio/"
+                f"long-ref: required transcript missing: {_2_CLEANED_CHUNKS}"
             )
 
-    if not os.path.exists(_2_CLEANED_CHUNKS):
-        raise FileNotFoundError(
-            f"long-ref: required transcript missing: {_2_CLEANED_CHUNKS}"
+        df = pd.read_excel(_2_CLEANED_CHUNKS)
+        # _collect_clips only reads start/end/text; speaker_id intentionally ignored
+        # (this is the single-speaker stable-timbre path).
+        needed = {"start", "end", "text"}
+        missing = needed - set(df.columns)
+        if missing:
+            raise ValueError(
+                f"long-ref: cleaned_chunks missing required columns {missing}"
+            )
+        df = df.dropna(subset=["start", "end", "text"])
+        if df.empty:
+            raise ValueError("long-ref: cleaned_chunks empty after dropna")
+
+        clips = _collect_clips(df, total_seconds=target_seconds, max_clips=max_clips)
+        if not clips:
+            raise RuntimeError(
+                "long-ref: phrase selector returned no clips "
+                f"(target={target_seconds}s, max_clips={max_clips})"
+            )
+
+        audio = AudioSegment.from_file(src)
+        combined = AudioSegment.silent(duration=0)
+        picked_text_parts = []
+        for (start_s, end_s, text) in clips:
+            seg = audio[int(start_s * 1000): int(end_s * 1000)]
+            combined += seg + AudioSegment.silent(duration=200)
+            picked_text_parts.append(text.strip())
+
+        _REFERS_DIR.mkdir(parents=True, exist_ok=True)
+        tmp_wav = LONG_REF_PATH.with_name(f".{LONG_REF_PATH.name}.tmp")
+        try:
+            combined.export(str(tmp_wav), format="wav")
+            os.replace(tmp_wav, LONG_REF_PATH)
+        finally:
+            tmp_wav.unlink(missing_ok=True)
+
+        _BUILT_FOR_CHUNKS_SIG = _chunks_signature()
+
+        # Sidecar text file for debugging — what phrases got picked.
+        try:
+            (_REFERS_DIR / "_long_ref.txt").write_text(
+                " / ".join(p for p in picked_text_parts if p),
+                encoding="utf-8",
+            )
+        except Exception:
+            pass
+
+        print(
+            f"🎙️ long-ref built: {LONG_REF_PATH} "
+            f"({combined.duration_seconds:.1f}s, {len(clips)} phrases)"
         )
-
-    df = pd.read_excel(_2_CLEANED_CHUNKS)
-    # _collect_clips only reads start/end/text; speaker_id intentionally ignored
-    # (this is the single-speaker stable-timbre path).
-    needed = {"start", "end", "text"}
-    missing = needed - set(df.columns)
-    if missing:
-        raise ValueError(
-            f"long-ref: cleaned_chunks missing required columns {missing}"
-        )
-    df = df.dropna(subset=["start", "end", "text"])
-    if df.empty:
-        raise ValueError("long-ref: cleaned_chunks empty after dropna")
-
-    clips = _collect_clips(df, total_seconds=target_seconds, max_clips=max_clips)
-    if not clips:
-        raise RuntimeError(
-            "long-ref: phrase selector returned no clips "
-            f"(target={target_seconds}s, max_clips={max_clips})"
-        )
-
-    audio = AudioSegment.from_file(src)
-    combined = AudioSegment.silent(duration=0)
-    picked_text_parts = []
-    for (start_s, end_s, text) in clips:
-        seg = audio[int(start_s * 1000): int(end_s * 1000)]
-        combined += seg + AudioSegment.silent(duration=200)
-        picked_text_parts.append(text.strip())
-
-    _REFERS_DIR.mkdir(parents=True, exist_ok=True)
-    combined.export(str(LONG_REF_PATH), format="wav")
-    # Sidecar text file for debugging — what phrases got picked.
-    try:
-        (_REFERS_DIR / "_long_ref.txt").write_text(
-            " / ".join(p for p in picked_text_parts if p),
-            encoding="utf-8",
-        )
-    except Exception:
-        pass
-
-    print(
-        f"🎙️ long-ref built: {LONG_REF_PATH} "
-        f"({combined.duration_seconds:.1f}s, {len(clips)} phrases)"
-    )
-    return LONG_REF_PATH
+        return LONG_REF_PATH

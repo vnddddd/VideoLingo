@@ -44,52 +44,44 @@ def merge_subtitles_to_video():
     video_file = find_video_files()
     os.makedirs(os.path.dirname(OUTPUT_VIDEO), exist_ok=True)
 
-    burn = load_key("burn_subtitles")
+    burn = bool(load_key("burn_subtitles"))
     if not burn:
-        rprint("[bold yellow]burn_subtitles=False: rendering clean video without subtitle overlay (libass skipped).[/bold yellow]")
-    elif not os.path.exists(SRC_SRT) or not os.path.exists(TRANS_SRT):
-        rprint("Subtitle files not found in the 'output' directory.")
-        exit(1)
+        rprint("[bold yellow]burn_subtitles=False: stream-copying clean video without re-encoding.[/bold yellow]")
+        ffmpeg_cmd = ['ffmpeg', '-y', '-i', video_file, '-c', 'copy', OUTPUT_VIDEO]
+    else:
+        if not os.path.exists(SRC_SRT) or not os.path.exists(TRANS_SRT):
+            raise FileNotFoundError(
+                f"Subtitle files not found in '{OUTPUT_DIR}': {SRC_SRT}, {TRANS_SRT}"
+            )
 
-    video = cv2.VideoCapture(video_file)
-    TARGET_WIDTH = int(video.get(cv2.CAP_PROP_FRAME_WIDTH))
-    TARGET_HEIGHT = int(video.get(cv2.CAP_PROP_FRAME_HEIGHT))
-    video.release()
-    rprint(f"[bold green]Video resolution: {TARGET_WIDTH}x{TARGET_HEIGHT}[/bold green]")
+        video = cv2.VideoCapture(video_file)
+        TARGET_WIDTH = int(video.get(cv2.CAP_PROP_FRAME_WIDTH))
+        TARGET_HEIGHT = int(video.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        video.release()
+        if TARGET_WIDTH <= 0 or TARGET_HEIGHT <= 0:
+            raise RuntimeError(f"Could not read video dimensions from {video_file}")
+        rprint(f"[bold green]Video resolution: {TARGET_WIDTH}x{TARGET_HEIGHT}[/bold green]")
 
-    # Build the video filter chain. When burn_subtitles is False we skip the
-    # libass overlays — they're a single-threaded CPU bottleneck that starves
-    # the GPU encoder. Skipping them lets the hardware encoder run flat-out.
-    vf_parts = [
-        f"scale={TARGET_WIDTH}:{TARGET_HEIGHT}:force_original_aspect_ratio=decrease",
-        f"pad={TARGET_WIDTH}:{TARGET_HEIGHT}:(ow-iw)/2:(oh-ih)/2",
-    ]
-    if burn:
-        vf_parts.append(
-            f"subtitles={SRC_SRT}:force_style='FontSize={SRC_FONT_SIZE},FontName={FONT_NAME},"
-            f"PrimaryColour={SRC_FONT_COLOR},OutlineColour={SRC_OUTLINE_COLOR},OutlineWidth={SRC_OUTLINE_WIDTH},"
-            f"ShadowColour={SRC_SHADOW_COLOR},BorderStyle=1'"
-        )
-        vf_parts.append(
-            f"subtitles={TRANS_SRT}:force_style='FontSize={TRANS_FONT_SIZE},FontName={TRANS_FONT_NAME},"
-            f"PrimaryColour={TRANS_FONT_COLOR},OutlineColour={TRANS_OUTLINE_COLOR},OutlineWidth={TRANS_OUTLINE_WIDTH},"
-            f"BackColour={TRANS_BACK_COLOR},Alignment=2,MarginV=27,BorderStyle=4'"
-        )
-    vf_string = ','.join(vf_parts)
+        vf_parts = [
+            f"scale={TARGET_WIDTH}:{TARGET_HEIGHT}:force_original_aspect_ratio=decrease",
+            f"pad={TARGET_WIDTH}:{TARGET_HEIGHT}:(ow-iw)/2:(oh-ih)/2",
+            (
+                f"subtitles={SRC_SRT}:force_style='FontSize={SRC_FONT_SIZE},FontName={FONT_NAME},"
+                f"PrimaryColour={SRC_FONT_COLOR},OutlineColour={SRC_OUTLINE_COLOR},OutlineWidth={SRC_OUTLINE_WIDTH},"
+                f"ShadowColour={SRC_SHADOW_COLOR},BorderStyle=1'"
+            ),
+            (
+                f"subtitles={TRANS_SRT}:force_style='FontSize={TRANS_FONT_SIZE},FontName={TRANS_FONT_NAME},"
+                f"PrimaryColour={TRANS_FONT_COLOR},OutlineColour={TRANS_OUTLINE_COLOR},OutlineWidth={TRANS_OUTLINE_WIDTH},"
+                f"BackColour={TRANS_BACK_COLOR},Alignment=2,MarginV=27,BorderStyle=4'"
+            ),
+        ]
+        vf_string = ','.join(vf_parts)
 
-    ffmpeg_cmd = [
-        'ffmpeg', '-i', video_file,
-        '-vf', vf_string.encode('utf-8'),
-    ]
-
-    # Hardware-accelerated encoder selection (cpu/nvenc/qsv/amf/auto)
-    # Honors new config fields: ffmpeg_hwaccel / ffmpeg_preset / ffmpeg_quality
-    # Falls back to legacy ffmpeg_gpu=true (=nvenc) for backward compatibility.
-    from core.utils.ffmpeg_utils import get_video_encoder_args
-    encoder_args, encoder_name = get_video_encoder_args()
-    rprint(f"[bold green]Video encoder: {encoder_name}[/bold green]")
-    ffmpeg_cmd.extend(encoder_args)
-    ffmpeg_cmd.extend(['-y', OUTPUT_VIDEO])
+        from core.utils.ffmpeg_utils import get_video_encoder_args
+        encoder_args, encoder_name = get_video_encoder_args()
+        rprint(f"[bold green]Video encoder: {encoder_name}[/bold green]")
+        ffmpeg_cmd = ['ffmpeg', '-i', video_file, '-vf', vf_string, *encoder_args, '-y', OUTPUT_VIDEO]
 
     rprint("🎬 Start merging subtitles to video...")
     start_time = time.time()
@@ -97,14 +89,15 @@ def merge_subtitles_to_video():
 
     try:
         process.wait()
-        if process.returncode == 0:
-            rprint(f"\n✅ Done! Time taken: {time.time() - start_time:.2f} seconds")
-        else:
-            rprint("\n❌ FFmpeg execution error")
-    except Exception as e:
-        rprint(f"\n❌ Error occurred: {e}")
+        if process.returncode != 0 or not os.path.exists(OUTPUT_VIDEO):
+            raise RuntimeError(
+                f"FFmpeg failed to produce {OUTPUT_VIDEO} (return code {process.returncode})"
+            )
+        rprint(f"\n✅ Done! Time taken: {time.time() - start_time:.2f} seconds")
+    except Exception:
         if process.poll() is None:
             process.kill()
+        raise
 
 if __name__ == "__main__":
     merge_subtitles_to_video()

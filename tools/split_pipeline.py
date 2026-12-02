@@ -26,6 +26,7 @@ Run from the VideoLingo project root, for example:
 from __future__ import annotations
 
 import argparse
+import ast
 import html
 import json
 import os
@@ -529,7 +530,7 @@ def _expected_audio_segment_files() -> list[Path]:
         number = row["number"]
         lines = row["lines"]
         if isinstance(lines, str):
-            lines = eval(lines)
+            lines = ast.literal_eval(lines)
         for line_index in range(len(lines)):
             expected.append(AUDIO_SEGS_DIR / f"{number}_{line_index}.wav")
     return expected
@@ -604,9 +605,23 @@ def _text_and_audio_steps() -> list[tuple[str, Callable[[], object]]]:
         # dynamic (instant) cloning feeds refers/{number}.wav to Fish for every
         # line, and without those clips every speaker collapses onto the single
         # long reference.
-        if _directory_has_files(AUDIO_REFERS_DIR, "*.wav"):
-            print(f"[SKIP] Reference audio extraction: {_display_path(AUDIO_REFERS_DIR)} already contains wav files.")
-            return
+        # Mirror _9_refer_audio's completeness check: a partial run or a lone
+        # _long_ref.wav must not skip extracting the per-line clips.
+        if AUDIO_REFERS_DIR.is_dir() and _checkpoint_complete([AUDIO_TASK_FILE]):
+            import pandas as pd
+
+            expected = len(pd.read_excel(AUDIO_TASK_FILE))
+            present = sum(
+                1
+                for item in AUDIO_REFERS_DIR.iterdir()
+                if item.is_file() and item.suffix == ".wav" and not item.name.startswith("_")
+            )
+            if expected > 0 and present >= expected:
+                print(
+                    f"[SKIP] Reference audio extraction: {_display_path(AUDIO_REFERS_DIR)} "
+                    f"already has {present}/{expected} wav files."
+                )
+                return
         _9_refer_audio = _core_module("_9_refer_audio")
         _9_refer_audio.extract_refer_audio_main()
         if not _directory_has_files(AUDIO_REFERS_DIR, "*.wav"):
@@ -777,6 +792,15 @@ def _ffmpeg_probe() -> None:
     print(f"ffmpeg: {first_line}")
 
 
+def cmd_confirm_speaker_picks(args: argparse.Namespace) -> None:
+    """Persist speaker picks via _3_speaker_preview in a short-lived subprocess."""
+    picks_path = Path(args.picks_json)
+    picks = json.loads(picks_path.read_text(encoding="utf-8"))
+    from core import _3_speaker_preview
+
+    _3_speaker_preview.confirm_picks(picks)
+
+
 def cmd_remote_render(args: argparse.Namespace) -> None:
     """Run only the final VideoLingo render stage on the render machine."""
     files = _manifest_for_render()
@@ -847,6 +871,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="Run only _12_dub_to_vid.py on prepared render inputs.",
     )
     render.set_defaults(func=cmd_remote_render)
+
+    confirm_picks = subparsers.add_parser(
+        "confirm-speaker-picks",
+        help="Validate and persist speaker_voice_map picks from a JSON file.",
+    )
+    confirm_picks.add_argument("picks_json", help="Path to JSON file holding the picks object.")
+    confirm_picks.set_defaults(func=cmd_confirm_speaker_picks)
 
     return parser
 

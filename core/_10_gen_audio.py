@@ -1,3 +1,4 @@
+import ast
 import os
 import re
 import time
@@ -134,6 +135,26 @@ def parse_df_srt_time(time_str: str) -> float:
     seconds, milliseconds = seconds.split('.')
     return int(hours) * 3600 + int(minutes) * 60 + int(seconds) + int(milliseconds) / 1000
 
+def _build_atempo_filter(speed_factor: float) -> str:
+    """Build a valid ffmpeg atempo filter chain for any positive speed factor.
+
+    Older ffmpeg builds reject a single atempo outside [0.5, 2.0]; chaining
+    keeps every stage within [0.5, 2.0] while preserving the exact ratio.
+    """
+    if speed_factor <= 0:
+        raise ValueError(f"speed_factor must be positive, got {speed_factor}")
+    factors = []
+    remaining = float(speed_factor)
+    while remaining > 2.0:
+        factors.append(2.0)
+        remaining /= 2.0
+    while remaining < 0.5:
+        factors.append(0.5)
+        remaining /= 0.5
+    factors.append(remaining)
+    return ",".join(f"atempo={f:.6f}".rstrip("0").rstrip(".") for f in factors)
+
+
 def adjust_audio_speed(input_file: str, output_file: str, speed_factor: float) -> None:
     """Adjust audio speed and handle edge cases"""
     # If the speed factor is close to 1, directly copy the file
@@ -141,9 +162,9 @@ def adjust_audio_speed(input_file: str, output_file: str, speed_factor: float) -
         shutil.copy2(input_file, output_file)
         _ensure_non_empty_wav(output_file)
         return
-        
-    atempo = speed_factor
-    cmd = ['ffmpeg', '-i', input_file, '-filter:a', f'atempo={atempo}', '-y', output_file]
+
+    atempo_filter = _build_atempo_filter(speed_factor)
+    cmd = ['ffmpeg', '-i', input_file, '-filter:a', atempo_filter, '-y', output_file]
     input_duration = get_audio_duration(input_file)
     max_retries = 2
     for attempt in range(max_retries):
@@ -157,7 +178,7 @@ def adjust_audio_speed(input_file: str, output_file: str, speed_factor: float) -
             # speed factor. Do not hard-trim the tail; that can cut speech.
             if output_duration >= expected_duration * 1.02 and input_duration < 3 and diff <= 0.1:
                 refined_speed_factor = speed_factor * (output_duration / expected_duration)
-                refined_cmd = ['ffmpeg', '-i', input_file, '-filter:a', f'atempo={refined_speed_factor}', '-y', output_file]
+                refined_cmd = ['ffmpeg', '-i', input_file, '-filter:a', _build_atempo_filter(refined_speed_factor), '-y', output_file]
                 subprocess.run(refined_cmd, check=True, stderr=subprocess.PIPE)
                 _ensure_non_empty_wav(output_file)
                 print(f"Refined speed adjustment to expected duration: {expected_duration:.2f} seconds")
@@ -204,7 +225,9 @@ def fit_audio_to_duration(input_file: str, target_duration: float, current_speed
 
 
 def parse_lines_value(lines):
-    return eval(lines) if isinstance(lines, str) else list(lines)
+    if isinstance(lines, str):
+        return ast.literal_eval(lines)
+    return list(lines)
 
 
 def get_row_speaker_id(row: pd.Series):
@@ -331,7 +354,7 @@ def fit_or_shorten_line(
     max_speed_factor = float(load_key("speed_factor.max"))
     min_duration = MIN_SEGMENT_DURATION_MS / 1000
     lines = parse_lines_value(tasks_df.at[row_index, 'lines'])
-    original_text = str(lines[line_index])
+    current_text = str(lines[line_index])
     duration = get_audio_duration(output_file)
     overrun = duration - target_duration
 
@@ -339,7 +362,7 @@ def fit_or_shorten_line(
         if allow_overrun and overrun <= SAFE_TIMELINE_OVERRUN_SECONDS:
             rprint(
                 f"[yellow]Audio target is too short ({target_duration:.3f}s); keeping current audio "
-                f"and allowing {overrun:.3f}s overrun: {original_text}[/yellow]"
+                f"and allowing {overrun:.3f}s overrun: {current_text}[/yellow]"
             )
             return duration
         raise Exception(
@@ -370,23 +393,24 @@ def fit_or_shorten_line(
             if allow_overrun and overrun <= SAFE_TIMELINE_OVERRUN_SECONDS:
                 rprint(
                     f"[yellow]Audio exceeds target by {overrun:.3f}s; keeping current audio "
-                    f"and allowing timeline overrun: {original_text}[/yellow]"
+                    f"and allowing timeline overrun: {current_text}[/yellow]"
                 )
                 return duration
 
             if rewrite_attempt >= max_rewrites:
                 raise
 
-            shortened_text = shorten_text_for_audio_fit(original_text, raw_target_duration)
-            if shortened_text == original_text:
-                if allow_overrun and is_short_unshrinkable_text(original_text):
+            shortened_text = shorten_text_for_audio_fit(current_text, raw_target_duration)
+            if shortened_text == current_text:
+                if allow_overrun and is_short_unshrinkable_text(current_text):
                     rprint(
                         f"[yellow]Short subtitle cannot be shortened safely; keeping current audio "
-                        f"and allowing {overrun:.3f}s overrun: {original_text}[/yellow]"
+                        f"and allowing {overrun:.3f}s overrun: {current_text}[/yellow]"
                     )
                     return duration
                 raise
 
+            current_text = shortened_text
             lines[line_index] = shortened_text
             tasks_df.at[row_index, 'lines'] = lines
             tasks_df.at[row_index, 'text'] = ' '.join(str(line) for line in lines)
@@ -557,10 +581,10 @@ def generate_tts_audio(tasks_df: pd.DataFrame) -> pd.DataFrame:
         max_workers = load_positive_int("tts_max_workers", fallback_key="max_workers", default=1) if load_key("tts_method") != "gpt_sovits" else 1
         # parallel processing for remaining tasks
         if len(tasks_df) > warmup_size:
-            remaining_tasks = tasks_df.iloc[warmup_size:].copy()
+            remaining_tasks = tasks_df.iloc[warmup_size:]
             with ThreadPoolExecutor(max_workers=max_workers) as executor:
                 futures = [
-                    executor.submit(process_row, row, tasks_df.copy())
+                    executor.submit(process_row, row, tasks_df)
                     for _, row in remaining_tasks.iterrows()
                 ]
                 
@@ -582,19 +606,21 @@ def process_chunk(chunk_df: pd.DataFrame, accept: float, min_speed: float) -> tu
     tol_durs = chunk_df['tol_dur'].sum()
     durations = tol_durs - chunk_df.iloc[-1]['tolerance']
     all_gaps = chunk_df['gap'].sum() - chunk_df.iloc[-1]['gap']
-    
+
     keep_gaps = True
     speed_var_error = 0.1
+    eff_durations = max(durations - speed_var_error, durations * 0.5, 0.05)
+    eff_tol_durs = max(tol_durs - speed_var_error, tol_durs * 0.5, 0.05)
 
     if (chunk_durs + all_gaps) / accept < durations:
-        speed_factor = max(min_speed, (chunk_durs + all_gaps) / (durations-speed_var_error))
+        speed_factor = max(min_speed, (chunk_durs + all_gaps) / eff_durations)
     elif chunk_durs / accept < durations:
-        speed_factor = max(min_speed, chunk_durs / (durations-speed_var_error))
+        speed_factor = max(min_speed, chunk_durs / eff_durations)
         keep_gaps = False
     elif (chunk_durs + all_gaps) / accept < tol_durs:
-        speed_factor = max(min_speed, (chunk_durs + all_gaps) / (tol_durs-speed_var_error))
+        speed_factor = max(min_speed, (chunk_durs + all_gaps) / eff_tol_durs)
     else:
-        speed_factor = chunk_durs / (tol_durs-speed_var_error)
+        speed_factor = max(min_speed, chunk_durs / eff_tol_durs)
         keep_gaps = False
 
     max_speed = float(load_key("speed_factor.max"))
@@ -691,8 +717,9 @@ def merge_chunks(tasks_df: pd.DataFrame) -> pd.DataFrame:
     chunk_plans = []   # [{start_idx, end_idx, chunk_df, speed_factor, keep_gaps}, ...]
     jobs = []          # [(number, line_index, temp_file, output_file, speed_factor), ...]
     chunk_start = 0
+    last_idx = len(tasks_df) - 1
     for index, row in tasks_df.iterrows():
-        if row['cut_off'] != 1:
+        if row['cut_off'] != 1 and index != last_idx:
             continue
         chunk_df = tasks_df.iloc[chunk_start:index + 1].reset_index(drop=True)
         speed_factor, keep_gaps = process_chunk(chunk_df, accept, min_speed)
@@ -802,6 +829,8 @@ def merge_chunks(tasks_df: pd.DataFrame) -> pd.DataFrame:
 
 def gen_audio() -> None:
     """Main function: Generate audio and process timeline"""
+    with _unvoiced_lock:
+        _UNVOICED_LINES.clear()
     rprint("[bold magenta]Starting audio generation process...[/bold magenta]")
     
     # Step1: Create necessary directories

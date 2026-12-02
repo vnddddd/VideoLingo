@@ -1,7 +1,7 @@
 from pathlib import Path
 import requests
 import json
-from core.utils import load_key, except_handler
+from core.utils import load_key, except_handler, load_timeout
 
 BASE_URL = "https://api.302.ai/v1/audio/speech"
 VOICE_LIST = ["alloy", "echo", "fable", "onyx", "nova", "shimmer"]
@@ -41,8 +41,7 @@ def openai_tts(text, save_path, voice_cfg=None):
             f.write(response.content)
         print(f"Audio saved to {speech_file_path}")
     else:
-        print(f"Error: {response.status_code}")
-        print(response.text)
+        raise RuntimeError(f"OpenAI TTS API error {response.status_code}: {response.text[:500]}")
 
 if __name__ == "__main__":
     openai_tts("Hi! Welcome to VideoLingo!", "test.wav")

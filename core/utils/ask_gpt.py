@@ -13,6 +13,10 @@ from core.utils.decorator import except_handler
 
 LOCK = Lock()
 GPT_LOG_FOLDER = 'output/gpt_log'
+_CACHE_MISS = object()
+# In-memory index keyed by (abs_folder, log_title) -> (disk_signature, {(model, prompt, resp_type): resp}).
+# Eliminates O(N^2) full-file JSON rewrite on every call under high LLM concurrency.
+_MEM_CACHE = {}
 
 # ------------
 # OpenAI client cache (per api_key + base_url).
@@ -53,27 +57,84 @@ def _get_client():
         return client
 
 
-def _save_cache(model, prompt, resp_content, resp_type, resp, message=None, log_title="default"):
-    with LOCK:
-        logs = []
-        file = os.path.join(GPT_LOG_FOLDER, f"{log_title}.json")
-        os.makedirs(os.path.dirname(file), exist_ok=True)
-        if os.path.exists(file):
-            with open(file, 'r', encoding='utf-8') as f:
-                logs = json.load(f)
-        logs.append({"model": model, "prompt": prompt, "resp_content": resp_content, "resp_type": resp_type, "resp": resp, "message": message})
-        with open(file, 'w', encoding='utf-8') as f:
-            json.dump(logs, f, ensure_ascii=False, indent=4)
+def _file_sig(path):
+    try:
+        st = os.stat(path)
+        return (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
 
-def _load_cache(prompt, resp_type, log_title):
-    with LOCK:
-        file = os.path.join(GPT_LOG_FOLDER, f"{log_title}.json")
-        if os.path.exists(file):
-            with open(file, 'r', encoding='utf-8') as f:
+
+def _get_title_index_unlocked(log_title):
+    folder = os.path.abspath(GPT_LOG_FOLDER)
+    jsonl_path = os.path.join(folder, f"{log_title}.jsonl")
+    legacy_path = os.path.join(folder, f"{log_title}.json")
+    sig = (_file_sig(jsonl_path), _file_sig(legacy_path))
+    key = (folder, log_title)
+    cached = _MEM_CACHE.get(key)
+    if cached is not None and cached[0] == sig:
+        return cached[1], jsonl_path
+
+    index = {}
+    if os.path.exists(legacy_path):
+        try:
+            with open(legacy_path, 'r', encoding='utf-8') as f:
                 for item in json.load(f):
-                    if item["prompt"] == prompt and item["resp_type"] == resp_type:
-                        return item["resp"]
-        return False
+                    if isinstance(item, dict) and "prompt" in item:
+                        index[(item.get("model"), item["prompt"], item.get("resp_type"))] = item.get("resp")
+        except Exception:
+            pass
+    if os.path.exists(jsonl_path):
+        try:
+            with open(jsonl_path, 'r', encoding='utf-8') as f:
+                for line in f:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        item = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if isinstance(item, dict) and "prompt" in item:
+                        index[(item.get("model"), item["prompt"], item.get("resp_type"))] = item.get("resp")
+        except Exception:
+            pass
+
+    _MEM_CACHE[key] = (sig, index)
+    return index, jsonl_path
+
+
+def _save_cache(model, prompt, resp_content, resp_type, resp, message=None, log_title="default"):
+    record = {
+        "model": model,
+        "prompt": prompt,
+        "resp_content": resp_content,
+        "resp_type": resp_type,
+        "resp": resp,
+        "message": message,
+    }
+    with LOCK:
+        index, jsonl_path = _get_title_index_unlocked(log_title)
+        os.makedirs(os.path.dirname(jsonl_path), exist_ok=True)
+        with open(jsonl_path, 'a', encoding='utf-8') as f:
+            f.write(json.dumps(record, ensure_ascii=False) + "\n")
+        index[(model, prompt, resp_type)] = resp
+        folder = os.path.abspath(GPT_LOG_FOLDER)
+        legacy_path = os.path.join(folder, f"{log_title}.json")
+        _MEM_CACHE[(folder, log_title)] = ((_file_sig(jsonl_path), _file_sig(legacy_path)), index)
+
+def _load_cache(prompt, resp_type, log_title, model=None):
+    with LOCK:
+        index, _ = _get_title_index_unlocked(log_title)
+        val = index.get((model, prompt, resp_type), _CACHE_MISS)
+        if val is not _CACHE_MISS:
+            return val
+        # Backward compat: old callers or legacy entries without model
+        if model is None:
+            for (_m, p, rt), resp in index.items():
+                if p == prompt and rt == resp_type:
+                    return resp
+        return _CACHE_MISS
 
 # ------------
 # ask gpt once
@@ -83,13 +144,13 @@ def _load_cache(prompt, resp_type, log_title):
 def ask_gpt(prompt, resp_type=None, valid_def=None, log_title="default"):
     if not load_key("api.key"):
         raise ValueError("API key is not set")
-    # check cache
-    cached = _load_cache(prompt, resp_type, log_title)
-    if cached:
+    model = load_key("api.model")
+    # check cache (scoped by model + prompt + resp_type)
+    cached = _load_cache(prompt, resp_type, log_title, model=model)
+    if cached is not _CACHE_MISS:
         rprint("use cache response")
         return cached
 
-    model = load_key("api.model")
     client = _get_client()
     response_format = {"type": "json_object"} if resp_type == "json" and load_key("api.llm_support_json") else None
 
@@ -98,12 +159,15 @@ def ask_gpt(prompt, resp_type=None, valid_def=None, log_title="default"):
     params = dict(
         model=model,
         messages=messages,
-        response_format=response_format,
         timeout=load_timeout("llm", 300)
     )
+    if response_format is not None:
+        params["response_format"] = response_format
     resp_raw = client.chat.completions.create(**params)
 
     # process and return full result
+    if not resp_raw.choices or resp_raw.choices[0].message.content is None:
+        raise ValueError("❎ API returned empty choices or null message content")
     resp_content = resp_raw.choices[0].message.content
     if resp_type == "json":
         resp = json_repair.loads(resp_content)

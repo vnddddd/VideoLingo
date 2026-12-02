@@ -60,33 +60,30 @@ def merge_video_audio():
             "rendering final video with translated dub only.[/bold yellow]"
         )
 
-    if not load_key("burn_subtitles"):
-        rprint("[bold yellow]burn_subtitles=False: rendering dub video without subtitle overlay (libass skipped).[/bold yellow]")
+    burn = bool(load_key("burn_subtitles"))
+    if not burn:
+        rprint("[bold yellow]burn_subtitles=False: stream-copying video without re-encoding.[/bold yellow]")
+    else:
+        if not os.path.exists(DUB_SUB_FILE):
+            raise FileNotFoundError(f"Subtitle file not found for burn-in: {DUB_SUB_FILE}")
+        video = cv2.VideoCapture(VIDEO_FILE)
+        TARGET_WIDTH = int(video.get(cv2.CAP_PROP_FRAME_WIDTH))
+        TARGET_HEIGHT = int(video.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        video.release()
+        if TARGET_WIDTH <= 0 or TARGET_HEIGHT <= 0:
+            raise RuntimeError(f"Could not read video dimensions from {VIDEO_FILE}")
+        rprint(f"[bold green]Video resolution: {TARGET_WIDTH}x{TARGET_HEIGHT}[/bold green]")
 
-    # Merge video and audio with translated subtitles.
-    video = cv2.VideoCapture(VIDEO_FILE)
-    TARGET_WIDTH = int(video.get(cv2.CAP_PROP_FRAME_WIDTH))
-    TARGET_HEIGHT = int(video.get(cv2.CAP_PROP_FRAME_HEIGHT))
-    video.release()
-    rprint(f"[bold green]Video resolution: {TARGET_WIDTH}x{TARGET_HEIGHT}[/bold green]")
-
-    burn = load_key("burn_subtitles")
-    # Build the video filter graph. When burn_subtitles is False we skip the
-    # libass overlay — it's a single-threaded CPU bottleneck that starves the
-    # GPU encoder. Without it the hardware encoder can run flat-out.
-    video_chain = (
-        f"[0:v]scale={TARGET_WIDTH}:{TARGET_HEIGHT}:force_original_aspect_ratio=decrease,"
-        f"pad={TARGET_WIDTH}:{TARGET_HEIGHT}:(ow-iw)/2:(oh-ih)/2"
-    )
-    if burn:
         subtitle_filter = (
             f"subtitles={DUB_SUB_FILE}:force_style='FontSize={TRANS_FONT_SIZE},"
             f"FontName={TRANS_FONT_NAME},PrimaryColour={TRANS_FONT_COLOR},"
             f"OutlineColour={TRANS_OUTLINE_COLOR},OutlineWidth={TRANS_OUTLINE_WIDTH},"
             f"BackColour={TRANS_BACK_COLOR},Alignment=2,MarginV=27,BorderStyle=4'"
         )
-        video_chain += f",{subtitle_filter}"
-    video_chain += "[v]"
+        video_chain = (
+            f"[0:v]scale={TARGET_WIDTH}:{TARGET_HEIGHT}:force_original_aspect_ratio=decrease,"
+            f"pad={TARGET_WIDTH}:{TARGET_HEIGHT}:(ow-iw)/2:(oh-ih)/2,{subtitle_filter}[v]"
+        )
 
     # Final loudness normalization is applied to the audio stream that actually
     # gets muxed, so the exported video -- not just the standalone dub track --
@@ -108,28 +105,20 @@ def merge_video_audio():
     )
 
     if demucs_enabled:
-        cmd = [
-            'ffmpeg', '-y', '-i', VIDEO_FILE, '-i', background_file, '-i', DUB_AUDIO,
-            '-filter_complex',
-            f'{video_chain};'
-            f'[1:a][2:a]{BACKGROUND_MIX_FILTER}[mixed];'
-            f'[mixed]{audio_filter}[a]'
-        ]
+        audio_chain = f'[1:a][2:a]{BACKGROUND_MIX_FILTER}[mixed];[mixed]{audio_filter}[a]'
+        cmd = ['ffmpeg', '-y', '-i', VIDEO_FILE, '-i', background_file, '-i', DUB_AUDIO]
     else:
-        cmd = [
-            'ffmpeg', '-y', '-i', VIDEO_FILE, '-i', DUB_AUDIO,
-            '-filter_complex',
-            f'{video_chain};'
-            f'[1:a]{audio_filter}[a]'
-        ]
+        audio_chain = f'[1:a]{audio_filter}[a]'
+        cmd = ['ffmpeg', '-y', '-i', VIDEO_FILE, '-i', DUB_AUDIO]
 
-    # Hardware-accelerated encoder selection (cpu/nvenc/qsv/amf/auto)
-    # See core/utils/ffmpeg_utils.py for supported config fields.
-    from core.utils.ffmpeg_utils import get_video_encoder_args
-    encoder_args, encoder_name = get_video_encoder_args()
-    rprint(f"[bold green]Video encoder: {encoder_name}[/bold green]")
-    cmd.extend(['-map', '[v]', '-map', '[a]'])
-    cmd.extend(encoder_args)
+    if burn:
+        from core.utils.ffmpeg_utils import get_video_encoder_args
+        encoder_args, encoder_name = get_video_encoder_args()
+        rprint(f"[bold green]Video encoder: {encoder_name}[/bold green]")
+        cmd.extend(['-filter_complex', f'{video_chain};{audio_chain}', '-map', '[v]', '-map', '[a]'])
+        cmd.extend(encoder_args)
+    else:
+        cmd.extend(['-filter_complex', audio_chain, '-map', '0:v:0', '-map', '[a]', '-c:v', 'copy'])
 
     cmd.extend(['-c:a', 'aac', '-b:a', '96k', DUB_VIDEO])
 

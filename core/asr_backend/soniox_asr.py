@@ -28,6 +28,32 @@ def _auth_headers(api_key):
     return {"Authorization": f"Bearer {api_key}"}
 
 _UPLOAD_RETRIES = 5
+_TRANSIENT_ERRORS = (
+    requests.exceptions.SSLError,
+    requests.exceptions.ConnectionError,
+    requests.exceptions.Timeout,
+)
+
+
+def _request_with_retry(method, url, *, retries=4, action="Soniox request", **kwargs):
+    """Retry transient network/TLS drops so long async jobs are not lost mid-poll."""
+    last_error = None
+    for attempt in range(retries):
+        try:
+            r = requests.request(method, url, **kwargs)
+            r.raise_for_status()
+            return r
+        except _TRANSIENT_ERRORS as exc:
+            last_error = exc
+            if attempt == retries - 1:
+                break
+            wait = min(2 ** attempt, 10)
+            rprint(
+                f"[yellow]{action} interrupted ({type(exc).__name__}); "
+                f"retry {attempt + 1}/{retries - 1} in {wait}s[/yellow]"
+            )
+            time.sleep(wait)
+    raise RuntimeError(f"{action} failed after {retries} attempts: {last_error}") from last_error
 
 
 def _upload_file(api_key, audio_path):
@@ -74,13 +100,14 @@ def _create_transcription(api_key, file_id, language=None, diarize=False):
         body["enable_speaker_diarization"] = True
     headers = _auth_headers(api_key)
     headers["Content-Type"] = "application/json"
-    r = requests.post(
+    r = _request_with_retry(
+        "POST",
         f"{BASE_URL}/v1/transcriptions",
+        action="Soniox create transcription",
         headers=headers,
         json=body,
         timeout=load_timeout("asr_request", 30),
     )
-    r.raise_for_status()
     return r.json()["id"]
 
 def _poll_transcription(api_key, tx_id):
@@ -88,12 +115,13 @@ def _poll_transcription(api_key, tx_id):
     poll_timeout_sec = _poll_timeout_sec()
     deadline = time.time() + poll_timeout_sec
     while time.time() < deadline:
-        r = requests.get(
+        r = _request_with_retry(
+            "GET",
             f"{BASE_URL}/v1/transcriptions/{tx_id}",
+            action="Soniox poll transcription",
             headers=_auth_headers(api_key),
             timeout=load_timeout("asr_request", 30),
         )
-        r.raise_for_status()
         data = r.json()
         status = data.get("status")
         if status == "completed":
@@ -109,12 +137,13 @@ def _poll_transcription(api_key, tx_id):
 
 def _fetch_transcript(api_key, tx_id):
     """GET /v1/transcriptions/{id}/transcript -> {text, tokens, ...}"""
-    r = requests.get(
+    r = _request_with_retry(
+        "GET",
         f"{BASE_URL}/v1/transcriptions/{tx_id}/transcript",
+        action="Soniox fetch transcript",
         headers=_auth_headers(api_key),
         timeout=load_timeout("asr_fetch", 60),
     )
-    r.raise_for_status()
     return r.json()
 
 def _best_effort_delete(api_key, tx_id, file_id):
@@ -163,16 +192,13 @@ def transcribe_audio_soniox(raw_audio_path, vocal_audio_path, start=None, end=No
         with open(LOG_FILE, "r", encoding="utf-8") as f:
             return json.load(f)
 
-    # ---- audio slice ----
-    y, sr = librosa.load(vocal_audio_path, sr=16000)
-    audio_duration = len(y) / sr
-    if start is None:
-        start = 0
-    if end is None:
-        end = audio_duration
-    start_sample = int(float(start) * sr)
-    end_sample = int(float(end) * sr)
-    y_slice = y[start_sample:end_sample]
+    # ---- audio slice (decode only the requested window, not the whole track) ----
+    offset = float(start) if start is not None else 0.0
+    slice_duration = max(0.0, float(end) - offset) if end is not None else None
+    y_slice, sr = librosa.load(
+        vocal_audio_path, sr=16000, offset=offset, duration=slice_duration
+    )
+    start = offset
 
     tmp_path = None
     tmp_fd = tempfile.NamedTemporaryFile(suffix=".mp3", delete=False)
@@ -192,6 +218,11 @@ def transcribe_audio_soniox(raw_audio_path, vocal_audio_path, start=None, end=No
             diarize = bool(load_key("whisper.soniox_diarize"))
         except KeyError:
             diarize = False
+        try:
+            if bool(load_key("multi_speaker_enabled")):
+                diarize = True
+        except KeyError:
+            pass
         language = load_key("whisper.language")
         if language == "auto":
             language = None

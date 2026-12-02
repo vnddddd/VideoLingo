@@ -1,54 +1,57 @@
 import http.client
 import json
 import os
+import threading
+from pathlib import Path
 import requests
 from pydub import AudioSegment
 from core.asr_backend.audio_preprocess import normalize_audio_volume
 from core.utils import *
 from core.utils.models import *
 
-API_KEY = load_key("f5tts.302_api")
 UPLOADED_REFER_URL = None
+_REFER_URL_LOCK = threading.Lock()
 
 def upload_file_to_302(file_path):
-    API_KEY = load_key("f5tts.302_api")
+    api_key = load_key("f5tts.302_api")
     url = "https://api.302.ai/302/upload-file"
-    
-    files = [('file', (os.path.basename(file_path), open(file_path, 'rb'), 'application/octet-stream'))]
-    headers = {'Authorization': f'Bearer {API_KEY}'}
-    
-    response = requests.request("POST", url, headers=headers, data={}, files=files, timeout=load_timeout("tts", 60))
-    
+
+    headers = {'Authorization': f'Bearer {api_key}'}
+    with open(file_path, 'rb') as fp:
+        files = [('file', (os.path.basename(file_path), fp, 'application/octet-stream'))]
+        response = requests.post(url, headers=headers, data={}, files=files, timeout=load_timeout("tts", 60))
+
     if response.status_code == 200:
         response_data = response.json()
         if response_data.get('code') == 200:
             return response_data.get('data')
-        return None
-    return None
+    raise RuntimeError(f"302.ai file upload failed ({response.status_code}): {response.text[:300]}")
 
 def _f5_tts(text: str, refer_url: str, save_path: str) -> bool:
+    api_key = load_key("f5tts.302_api")
     conn = http.client.HTTPSConnection("api.302.ai", timeout=load_timeout("tts", 60))
     payload = json.dumps({"gen_text": text, "ref_audio_url": refer_url, "model_type": "F5-TTS"})
-    headers = {'Authorization': f'Bearer {API_KEY}', 'Content-Type': 'application/json'}
+    headers = {'Authorization': f'Bearer {api_key}', 'Content-Type': 'application/json'}
 
-    conn.request("POST", "/302/submit/f5-tts", payload, headers)
-    res = conn.getresponse()
-    data = json.loads(res.read().decode("utf-8"))
-    
+    try:
+        conn.request("POST", "/302/submit/f5-tts", payload, headers)
+        res = conn.getresponse()
+        data = json.loads(res.read().decode("utf-8"))
+    finally:
+        conn.close()
+
     if "audio_url" in data and "url" in data["audio_url"]:
-        # Download audio file
         audio_url = data["audio_url"]["url"]
-        audio_conn = http.client.HTTPSConnection("file.302.ai", timeout=load_timeout("tts", 60))
-        audio_conn.request("GET", audio_url.replace("https://file.302.ai", ""))
-        audio_res = audio_conn.getresponse()
-        
-        with open(save_path, "wb") as f: 
-            f.write(audio_res.read())
-        print(f"Audio file saved to {save_path}")
+        audio_resp = requests.get(audio_url, timeout=load_timeout("tts", 60))
+        audio_resp.raise_for_status()
+        out_path = Path(save_path)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(out_path, "wb") as f:
+            f.write(audio_resp.content)
+        print(f"Audio file saved to {out_path}")
         return True
-    
-    print("Request failed:", data)
-    return False
+
+    raise RuntimeError(f"302.ai F5-TTS request failed: {data}")
 
 def _merge_audio(files, output: str) -> bool:
     """Merge audio files, add a brief silence"""
@@ -129,29 +132,28 @@ def f5_tts_for_videolingo(text: str, save_as: str, number: int, task_df, voice_c
     # different speakers don't overwrite each other's reference.
     if voice_cfg and voice_cfg.get("is_clone") and voice_cfg.get("ref_wav"):
         ref_wav = voice_cfg["ref_wav"]
-        if ref_wav not in _CLONE_REFER_URLS:
-            normalized = normalize_audio_volume(
-                ref_wav,
-                f"{_AUDIO_REFERS_DIR}/refer_normalized_clone_{Path(ref_wav).stem}.wav",
-            )
-            _CLONE_REFER_URLS[ref_wav] = upload_file_to_302(normalized)
-            rprint(f"[green]✅ Clone reference uploaded for {ref_wav}")
-        refer_url = _CLONE_REFER_URLS[ref_wav]
+        with _REFER_URL_LOCK:
+            if ref_wav not in _CLONE_REFER_URLS:
+                normalized = normalize_audio_volume(
+                    ref_wav,
+                    f"{_AUDIO_REFERS_DIR}/refer_normalized_clone_{Path(ref_wav).stem}.wav",
+                )
+                _CLONE_REFER_URLS[ref_wav] = upload_file_to_302(normalized)
+                rprint(f"[green]✅ Clone reference uploaded for {ref_wav}")
+            refer_url = _CLONE_REFER_URLS[ref_wav]
     else:
         # Default path: merged refer from task_df (shared cache).
-        if UPLOADED_REFER_URL is None:
-            refer_path = _get_ref_audio(task_df)
-            normalized_refer_path = normalize_audio_volume(refer_path, f"{_AUDIO_REFERS_DIR}/refer_normalized.wav")
-            UPLOADED_REFER_URL = upload_file_to_302(normalized_refer_path)
-            rprint(f"[green]✅ Reference audio uploaded, URL cached for reuse")
-        refer_url = UPLOADED_REFER_URL
+        with _REFER_URL_LOCK:
+            if UPLOADED_REFER_URL is None:
+                refer_path = _get_ref_audio(task_df)
+                if not refer_path:
+                    raise RuntimeError("F5-TTS: could not build reference audio")
+                normalized_refer_path = normalize_audio_volume(refer_path, f"{_AUDIO_REFERS_DIR}/refer_normalized.wav")
+                UPLOADED_REFER_URL = upload_file_to_302(normalized_refer_path)
+                rprint(f"[green]✅ Reference audio uploaded, URL cached for reuse")
+            refer_url = UPLOADED_REFER_URL
 
-    try:
-        success = _f5_tts(text=text, refer_url=refer_url, save_path=save_as)
-        return success
-    except Exception as e:
-        print(f"Error in f5_tts_for_videolingo: {str(e)}")
-        return False
+    return _f5_tts(text=text, refer_url=refer_url, save_path=save_as)
 
 if __name__ == "__main__":
     test_refer_url = "https://file.302.ai/gpt/imgs/20250226/717e574dc8e440e3b6f8cb4b3acb40e0.mp3"

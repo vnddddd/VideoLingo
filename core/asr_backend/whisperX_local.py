@@ -60,7 +60,9 @@ def check_hf_mirror():
 
 @except_handler("WhisperX processing error:")
 def transcribe_audio(raw_audio_file, vocal_audio_file, start, end):
-    os.environ['HF_ENDPOINT'] = check_hf_mirror()
+    mirror = check_hf_mirror()
+    if mirror:
+        os.environ['HF_ENDPOINT'] = mirror
     WHISPER_LANGUAGE = load_key("whisper.language")
     device = "cuda" if torch.cuda.is_available() else "cpu"
     rprint(f"🚀 Starting WhisperX using device: {device} ...")
@@ -119,8 +121,8 @@ def transcribe_audio(raw_audio_file, vocal_audio_file, start, end):
     del model
     torch.cuda.empty_cache()
 
-    # Save language
-    update_key("whisper.language", result['language'])
+    # Save detected language without clobbering user's whisper.language setting (e.g. 'auto')
+    update_key("whisper.detected_language", result['language'])
     if result['language'] == 'zh' and WHISPER_LANGUAGE != 'zh':
         raise ValueError("Please specify the transcription language as zh and try again!")
 
@@ -134,9 +136,9 @@ def transcribe_audio(raw_audio_file, vocal_audio_file, start, end):
     align_time = time.time() - align_start_time
     rprint(f"[cyan]⏱️ time align:[/cyan] {align_time:.2f}s")
 
-    # Free GPU resources again
-    torch.cuda.empty_cache()
+    # Free GPU resources again (delete model before emptying cache)
     del model_a
+    torch.cuda.empty_cache()
 
     # Adjust timestamps
     for segment in result['segments']:

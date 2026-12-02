@@ -45,6 +45,25 @@ def _apply_cookie_file(ydl_opts, cookies_path=None):
     if cookies_path and os.path.exists(cookies_path):
         ydl_opts["cookiefile"] = str(cookies_path)
 
+def _download_with_auto_update(ydl_opts, url):
+    """Download using installed yt-dlp first; only run pip upgrade if download fails."""
+    from yt_dlp import YoutubeDL
+
+    opts = dict(ydl_opts)
+    _apply_youtube_compatibility(opts)
+    try:
+        with YoutubeDL(opts) as ydl:
+            ydl.download([url])
+        return
+    except Exception as first_error:
+        rprint(f"[yellow]yt-dlp download failed ({first_error}); upgrading yt-dlp and retrying once...[/yellow]")
+        YoutubeDL = update_ytdlp()
+        retry_opts = dict(ydl_opts)
+        _apply_youtube_compatibility(retry_opts)
+        with YoutubeDL(retry_opts) as ydl:
+            ydl.download([url])
+
+
 def download_video_ytdlp(url, save_path='output', resolution='1080'):
     os.makedirs(save_path, exist_ok=True)
     # Format selection: prefer H.264 (avc1) over AV1/VP9.
@@ -86,22 +105,20 @@ def download_video_ytdlp(url, save_path='output', resolution='1080'):
     # Read Youtube Cookie File
     _apply_cookie_file(ydl_opts)
 
-    # Get YoutubeDL class after updating
-    YoutubeDL = update_ytdlp()
-    _apply_youtube_compatibility(ydl_opts)
-    with YoutubeDL(ydl_opts) as ydl:
-        ydl.download([url])
-    
+    _download_with_auto_update(ydl_opts, url)
+
     # Check and rename files after download
     for file in os.listdir(save_path):
-        if os.path.isfile(os.path.join(save_path, file)):
+        src_path = os.path.join(save_path, file)
+        if os.path.isfile(src_path):
             filename, ext = os.path.splitext(file)
             new_filename = sanitize_filename(filename)
-            if new_filename != filename:
-                os.rename(os.path.join(save_path, file), os.path.join(save_path, new_filename + ext))
+            dst_path = os.path.join(save_path, new_filename + ext)
+            if new_filename != filename and not os.path.exists(dst_path):
+                os.rename(src_path, dst_path)
 
 def download_audio_ytdlp(url, save_path='output', cookies_path=None):
-    """Download only the best audio stream and prepare output/audio/raw.mp3."""
+    """Download only the best audio stream and prepare <save_path>/audio/raw.mp3."""
     audio_dir = os.path.join(save_path, "audio")
     os.makedirs(audio_dir, exist_ok=True)
 
@@ -118,11 +135,8 @@ def download_audio_ytdlp(url, save_path='output', cookies_path=None):
     }
     _apply_cookie_file(ydl_opts, cookies_path=cookies_path)
 
-    YoutubeDL = update_ytdlp()
-    _apply_youtube_compatibility(ydl_opts)
     before = set(os.listdir(audio_dir))
-    with YoutubeDL(ydl_opts) as ydl:
-        ydl.download([url])
+    _download_with_auto_update(ydl_opts, url)
 
     candidates = []
     for file in os.listdir(audio_dir):
@@ -139,7 +153,7 @@ def download_audio_ytdlp(url, save_path='output', cookies_path=None):
     source_audio = max(candidates, key=os.path.getmtime)
     from core.asr_backend.audio_preprocess import convert_video_to_audio
 
-    convert_video_to_audio(source_audio)
+    convert_video_to_audio(source_audio, output_path=raw_audio)
 
     for path in candidates:
         if os.path.abspath(path) != os.path.abspath(raw_audio) and os.path.exists(path):
@@ -154,7 +168,7 @@ def find_video_files(save_path='output'):
     # change \\ to /, this happen on windows
     if sys.platform.startswith('win'):
         video_files = [file.replace("\\", "/") for file in video_files]
-    video_files = [file for file in video_files if not file.startswith("output/output")]
+    video_files = [file for file in video_files if not os.path.basename(file).startswith("output")]
     if len(video_files) != 1:
         raise ValueError(f"Number of videos found {len(video_files)} is not unique. Please check.")
     return video_files[0]

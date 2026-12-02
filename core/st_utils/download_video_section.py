@@ -24,7 +24,7 @@ def download_video_section():
                 sleep(1)
                 st.rerun()
             return True
-        except:
+        except (ValueError, FileNotFoundError):
             if os.path.exists(RAW_AUDIO_FILE):
                 st.audio(RAW_AUDIO_FILE)
                 if st.button(t("Delete and Reselect"), key="delete_audio_button"):
@@ -74,7 +74,7 @@ def download_video_section():
                 with open(os.path.join(OUTPUT_DIR, clean_name), "wb") as f:
                     f.write(uploaded_file.getbuffer())
 
-                if ext.lower() in load_key("allowed_audio_formats"):
+                if ext.lstrip('.').lower() in load_key("allowed_audio_formats"):
                     convert_audio_to_video(os.path.join(OUTPUT_DIR, clean_name))
                 st.rerun()
             else:

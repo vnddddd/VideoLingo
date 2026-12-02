@@ -1,3 +1,4 @@
+from pathlib import Path
 import requests
 from core.utils import *
 import json
@@ -41,13 +42,14 @@ def fish_tts(text: str, save_as: str, voice_cfg: dict = None) -> bool:
     if "url" in response_data:
         audio_response = requests.get(response_data["url"], timeout=load_timeout("tts", 60))
         audio_response.raise_for_status()
-        
-        with open(save_as, "wb") as f:
+
+        out_path = Path(save_as)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(out_path, "wb") as f:
             f.write(audio_response.content)
         return True
-    
-    print("Request failed:", response_data)
-    return False
+
+    raise RuntimeError(f"302.ai Fish TTS returned no audio url: {response_data}")
 
 if __name__ == '__main__':
     fish_tts("Hi! Welcome to VideoLingo!", "test.wav")

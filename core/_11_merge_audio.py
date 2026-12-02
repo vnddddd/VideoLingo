@@ -1,7 +1,8 @@
+import ast
 import os
 import wave
 import pandas as pd
-import numpy as np  # noqa: F401  # required by eval() for cells containing np.float64(...) repr (numpy 2.x)
+import numpy as np
 from pydub import AudioSegment
 from rich.progress import Progress, SpinnerColumn, TextColumn, BarColumn, TaskProgressColumn
 from rich.console import Console
@@ -17,15 +18,25 @@ DUB_NORMALIZED_FILE = 'output/dub_loudnorm.mp3'
 DUB_SUB_FILE = 'output/dub.srt'
 OUTPUT_FILE_TEMPLATE = f"{_AUDIO_SEGS_DIR}/{{}}.wav"
 
+def _parse_cell_list(value):
+    if not isinstance(value, str):
+        return value
+    try:
+        return ast.literal_eval(value)
+    except (ValueError, SyntaxError):
+        # Backward compatibility for older xlsx cells written with numpy 2.x np.float64(...) repr
+        return eval(value, {"__builtins__": {}}, {"np": np})
+
+
 def load_and_flatten_data(excel_file):
     """Load and flatten Excel data"""
     df = pd.read_excel(excel_file)
-    lines = [eval(line) if isinstance(line, str) else line for line in df['lines'].tolist()]
+    lines = [_parse_cell_list(line) for line in df['lines'].tolist()]
     lines = [item for sublist in lines for item in sublist]
-    
-    new_sub_times = [eval(time) if isinstance(time, str) else time for time in df['new_sub_times'].tolist()]
+
+    new_sub_times = [_parse_cell_list(time) for time in df['new_sub_times'].tolist()]
     new_sub_times = [item for sublist in new_sub_times for item in sublist]
-    
+
     return df, lines, new_sub_times
 
 def get_audio_files(df):
@@ -33,7 +44,7 @@ def get_audio_files(df):
     audios = []
     for index, row in df.iterrows():
         number = row['number']
-        line_count = len(eval(row['lines']) if isinstance(row['lines'], str) else row['lines'])
+        line_count = len(_parse_cell_list(row['lines']))
         for line_index in range(line_count):
             temp_file = OUTPUT_FILE_TEMPLATE.format(f"{number}_{line_index}")
             audios.append(temp_file)
@@ -69,35 +80,47 @@ def process_audio_segment(audio_file, fallback_duration_ms=100):
     return audio_segment
 
 def merge_audio_segments(audios, new_sub_times, sample_rate):
-    merged_audio = AudioSegment.silent(duration=0, frame_rate=sample_rate)
-    
+    # Assemble raw 16-bit mono PCM chunks in a list and join once at the end:
+    # avoids O(N^2) buffer copies of AudioSegment.__iadd__ and keeps absolute
+    # sample-accurate alignment (so skipped/short clips never drift later cues).
+    sample_width = 2
+    pcm_chunks: list[bytes] = []
+    current_samples = 0
+
     with Progress(SpinnerColumn(), TextColumn("[progress.description]{task.description}"), BarColumn(), TaskProgressColumn()) as progress:
         merge_task = progress.add_task("Merging audio segments...", total=len(audios))
-        
-        for i, (audio_file, time_range) in enumerate(zip(audios, new_sub_times)):
+
+        for audio_file, time_range in zip(audios, new_sub_times):
             if not os.path.exists(audio_file):
-                console.print(f"[bold yellow]Warning: Warning: File {audio_file} does not exist, skipping...[/bold yellow]")
+                console.print(f"[bold yellow]Warning: File {audio_file} does not exist, skipping...[/bold yellow]")
                 progress.advance(merge_task)
                 continue
-                
-            audio_segment = process_audio_segment(audio_file)
-            start_time, end_time = time_range
-            
-            # Add silence segment
-            if i > 0:
-                prev_end = new_sub_times[i-1][1]
-                silence_duration = start_time - prev_end
-                if silence_duration > 0:
-                    silence = AudioSegment.silent(duration=int(silence_duration * 1000), frame_rate=sample_rate)
-                    merged_audio += silence
-            elif start_time > 0:
-                silence = AudioSegment.silent(duration=int(start_time * 1000), frame_rate=sample_rate)
-                merged_audio += silence
-                
-            merged_audio += audio_segment
+
+            audio_segment = (
+                process_audio_segment(audio_file)
+                .set_frame_rate(sample_rate)
+                .set_channels(1)
+                .set_sample_width(sample_width)
+            )
+            start_time, _end_time = time_range
+            target_samples = max(0, int(round(float(start_time) * sample_rate)))
+
+            if target_samples > current_samples:
+                silence_samples = target_samples - current_samples
+                pcm_chunks.append(b"\x00" * (silence_samples * sample_width))
+                current_samples = target_samples
+
+            raw = audio_segment.raw_data
+            pcm_chunks.append(raw)
+            current_samples += len(raw) // sample_width
             progress.advance(merge_task)
-    
-    return merged_audio
+
+    return AudioSegment(
+        data=b"".join(pcm_chunks),
+        sample_width=sample_width,
+        frame_rate=sample_rate,
+        channels=1,
+    )
 
 def create_srt_subtitle():
     df, lines, new_sub_times = load_and_flatten_data(_8_1_AUDIO_TASK)
@@ -147,9 +170,10 @@ def merge_full_audio():
     with console.status("[bold cyan]Generating subtitle file...[/bold cyan]"):
         create_srt_subtitle()
     
+    if not audios:
+        raise ValueError("No audio segments found in tts_tasks.xlsx")
     if not os.path.exists(audios[0]):
-        console.print(f"[bold red]Error: Error: First audio file {audios[0]} does not exist![/bold red]")
-        return
+        raise FileNotFoundError(f"First audio segment does not exist: {audios[0]}")
     
     sample_rate = 16000
     console.print(f"[bold green]OK: Sample rate: {sample_rate}Hz[/bold green]")

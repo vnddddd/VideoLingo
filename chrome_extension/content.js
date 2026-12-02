@@ -1,11 +1,11 @@
 (() => {
-  if (window.__videolingoContentLoaded) {
+  const CONTENT_PROTOCOL_VERSION = 2;
+  if (window.__videolingoContentProtocolVersion === CONTENT_PROTOCOL_VERSION) {
     return;
   }
-  window.__videolingoContentLoaded = true;
+  window.__videolingoContentProtocolVersion = CONTENT_PROTOCOL_VERSION;
 
   const INSTANCE_ID = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
-  const CONTENT_PROTOCOL_VERSION = 2;
   const SUPERSEDE_EVENT = "videolingo:supersede-content";
   const DUB_AUDIO_SELECTOR = 'audio[data-videolingo-dub-audio="1"]';
 
@@ -37,6 +37,8 @@
     lastVideoCheckMs: 0,
     videoStalledSinceMs: null,
     urlWatchTimer: null,
+    urlWatchCleanups: [],
+    resizeObserver: null,
     lastUrl: location.href,
     subtitleOffset: readSubtitleOffset(),
     lastPlayError: null
@@ -378,7 +380,7 @@
     syncAudio(false);
   }
 
-  async function syncAudio(forcePlay = false) {
+  async function syncAudio(forcePlay = false, { scanDom = false } = {}) {
     if (!STATE.active) {
       return;
     }
@@ -388,10 +390,17 @@
       return;
     }
 
-    removeForeignDubAudios(audio);
-    enforceOriginalMuted();
+    if (scanDom) {
+      removeForeignDubAudios(audio);
+      enforceOriginalMuted();
+    } else if (!video.muted) {
+      enforceOriginalMuted();
+    }
     pauseOtherDubAudios(audio);
-    audio.playbackRate = video.playbackRate || 1;
+    const targetRate = video.playbackRate || 1;
+    if (audio.playbackRate !== targetRate) {
+      audio.playbackRate = targetRate;
+    }
 
     if (shouldPauseDubForVideo(video)) {
       audio.currentTime = video.currentTime || 0;
@@ -404,17 +413,19 @@
       audio.currentTime = video.currentTime || 0;
     }
 
-    try {
-      await audio.play();
-      STATE.lastPlayError = null;
-      if (shouldPauseDubForVideo(video)) {
-        audio.currentTime = video.currentTime || 0;
-        pauseAllDubAudios();
+    if (audio.paused || forcePlay) {
+      try {
+        await audio.play();
+        STATE.lastPlayError = null;
+        if (shouldPauseDubForVideo(video)) {
+          audio.currentTime = video.currentTime || 0;
+          pauseAllDubAudios();
+        }
+      } catch (error) {
+        // The next play/sync tick will retry after a user gesture. Record the
+        // reason so a silent overlay can be diagnosed instead of guessed at.
+        STATE.lastPlayError = error && error.name ? error.name : String(error);
       }
-    } catch (error) {
-      // The next play/sync tick will retry after a user gesture. Record the
-      // reason so a silent overlay can be diagnosed instead of guessed at.
-      STATE.lastPlayError = error && error.name ? error.name : String(error);
     }
   }
 
@@ -521,6 +532,10 @@
   function stopCurrentOverlay({ restoreOriginal = true } = {}) {
     STATE.overlayVersion += 1;
     removeListeners();
+    if (STATE.resizeObserver) {
+      STATE.resizeObserver.disconnect();
+      STATE.resizeObserver = null;
+    }
     if (STATE.timer) {
       clearInterval(STATE.timer);
       STATE.timer = null;
@@ -565,7 +580,17 @@
       clearInterval(STATE.urlWatchTimer);
       STATE.urlWatchTimer = null;
     }
+    for (const cleanup of STATE.urlWatchCleanups) {
+      try {
+        cleanup();
+      } catch {
+      }
+    }
+    STATE.urlWatchCleanups = [];
     stopCurrentOverlay({ restoreOriginal: true });
+    if (window.__videolingoContentProtocolVersion === CONTENT_PROTOCOL_VERSION) {
+      delete window.__videolingoContentProtocolVersion;
+    }
   }
 
   async function fetchBlobUrl(url) {
@@ -649,7 +674,6 @@
     addListener(video, "playing", markVideoReady);
     addListener(video, "canplay", markVideoReady);
     addListener(video, "canplaythrough", markVideoReady);
-    addListener(video, "timeupdate", markVideoReady);
     addListener(video, "ratechange", () => syncAudio(false));
     addListener(video, "volumechange", enforceOriginalMuted);
     addListener(document, "play", enforceOriginalMutedOnMediaEvent, true);
@@ -660,16 +684,19 @@
     addListener(document, "fullscreenchange", updatePosition);
     addListener(window, "keydown", blockYoutubeVolumeKeys, true);
 
+    if (typeof ResizeObserver === "function") {
+      STATE.resizeObserver = new ResizeObserver(updatePosition);
+      STATE.resizeObserver.observe(video);
+    }
+
     STATE.timer = setInterval(() => {
-      enforceOriginalMuted();
-      updatePosition();
       updateSubtitle();
       syncAudio(false);
     }, 150);
 
     updatePosition();
     updateSubtitle();
-    await syncAudio(!video.paused);
+    await syncAudio(!video.paused, { scanDom: true });
   }
 
   function currentOverlayState() {
@@ -710,19 +737,33 @@
     STATE.urlWatchTimer = setInterval(notifyUrlChanged, 1000);
     window.addEventListener("yt-navigate-finish", notifyUrlChanged);
     window.addEventListener("popstate", notifyUrlChanged);
+    STATE.urlWatchCleanups.push(() => {
+      window.removeEventListener("yt-navigate-finish", notifyUrlChanged);
+      window.removeEventListener("popstate", notifyUrlChanged);
+    });
 
     const originalPushState = history.pushState;
     const originalReplaceState = history.replaceState;
-    history.pushState = function pushState(...args) {
+    const wrappedPushState = function pushState(...args) {
       const result = originalPushState.apply(this, args);
       setTimeout(notifyUrlChanged, 0);
       return result;
     };
-    history.replaceState = function replaceState(...args) {
+    const wrappedReplaceState = function replaceState(...args) {
       const result = originalReplaceState.apply(this, args);
       setTimeout(notifyUrlChanged, 0);
       return result;
     };
+    history.pushState = wrappedPushState;
+    history.replaceState = wrappedReplaceState;
+    STATE.urlWatchCleanups.push(() => {
+      if (history.pushState === wrappedPushState) {
+        history.pushState = originalPushState;
+      }
+      if (history.replaceState === wrappedReplaceState) {
+        history.replaceState = originalReplaceState;
+      }
+    });
   }
 
   chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {

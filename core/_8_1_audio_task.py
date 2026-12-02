@@ -9,7 +9,6 @@ from core.utils import *
 from core.utils.models import *
 
 console = Console()
-speed_factor = load_key("speed_factor")
 
 TRANS_SUBS_FOR_AUDIO_FILE = 'output/audio/trans_subs_for_audio.srt'
 SRC_SUBS_FOR_AUDIO_FILE = 'output/audio/src_subs_for_audio.srt'
@@ -25,6 +24,7 @@ def check_len_then_trim(text, duration):
     global ESTIMATOR
     if ESTIMATOR is None:
         ESTIMATOR = init_estimator()
+    speed_factor = load_key("speed_factor")
     estimated_duration = estimate_duration(text, ESTIMATOR) / speed_factor['max']
     
     console.print(f"Subtitle text: {text}, "
@@ -116,6 +116,8 @@ def process_srt():
         
         subtitles.append({'number': number, 'start_time': start_time, 'end_time': end_time, 'duration': duration, 'text': text, 'origin': origin, 'speaker_id': speaker})
     
+    if not subtitles:
+        raise ValueError(f"No valid subtitle entries found in {TRANS_SUBS_FOR_AUDIO_FILE}")
     df = pd.DataFrame(subtitles)
     
     i = 0

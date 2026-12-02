@@ -1,4 +1,5 @@
 import os
+import threading
 import time
 import uuid
 import base64
@@ -18,6 +19,7 @@ API_URL_VOICE = "https://api.siliconflow.cn/v1/uploads/audio/voice"
 
 MODEL_NAME = "fishaudio/fish-speech-1.4"
 REFER_MAX_LENGTH = 90
+_CUSTOM_VOICE_LOCK = threading.Lock()
 
 @except_handler("Failed to generate audio using SiliconFlow Fish TTS", retry=2, delay=1)
 def siliconflow_fish_tts(text, save_path, mode="preset", voice_id=None, ref_audio=None, ref_text=None, check_duration=False):
@@ -67,26 +69,27 @@ def siliconflow_fish_tts(text, save_path, mode="preset", voice_id=None, ref_audi
     rprint(f"[red]Failed to generate audio | HTTP {response.status_code}")
     rprint(f"[red]Text: {text}")
     rprint(f"[red]Error details: {error_msg}")
-
-    return False
+    raise RuntimeError(f"SiliconFlow Fish TTS HTTP {response.status_code}: {error_msg}")
 
 @except_handler("Failed to create custom voice")
 def create_custom_voice(audio_path, text, custom_name=None):
     if not Path(audio_path).exists():
         raise FileNotFoundError(f"Audio file not found at {audio_path}")
-    
-    audio_base64 = f"data:audio/wav;base64,{base64.b64encode(open(audio_path, 'rb').read()).decode('utf-8')}"
+
+    with open(audio_path, 'rb') as fp:
+        audio_base64 = f"data:audio/wav;base64,{base64.b64encode(fp.read()).decode('utf-8')}"
     rprint(f"[yellow]✅ Successfully encoded audio file")
-    
+
     payload = {
         "audio": audio_base64,
         "model": MODEL_NAME,
         "customName": custom_name or str(uuid.uuid4())[:8],
         "text": text
     }
-    
+
     rprint(f"[yellow]🚀 Sending request to create voice...")
-    response = requests.post(API_URL_VOICE, json=payload, headers={"Authorization": f'Bearer {load_key["sf_fish_tts"]["api_key"]}', "Content-Type": "application/json"}, timeout=load_timeout("tts", 60))
+    api_key = load_key("sf_fish_tts.api_key")
+    response = requests.post(API_URL_VOICE, json=payload, headers={"Authorization": f'Bearer {api_key}', "Content-Type": "application/json"}, timeout=load_timeout("tts", 60))
     response_json = response.json()
     
     if response.status_code == 200:
@@ -221,20 +224,20 @@ def siliconflow_fish_tts_for_videolingo(text, save_as, number, task_df, voice_cf
             source_media = f"{raw_audio}:{stat.st_size}:{stat.st_mtime_ns}"
         custom_name = hashlib.md5(source_media.encode()).hexdigest()[:8]
         rprint(f"[yellow]Using custom name: {custom_name}")
-        log_name = load_key("sf_fish_tts.custom_name")
-        
-        if log_name != custom_name:
-            # Get the merged reference audio and text
-            ref_audio, ref_text = get_ref_audio(task_df)
-            if ref_audio is None or ref_text is None:
-                rprint(f"[red]Failed to get reference audio and text, falling back to preset mode")
-                return siliconflow_fish_tts(text, save_as, mode="preset")
-                
-            voice_id = create_custom_voice(ref_audio, ref_text, custom_name)
-            update_key("sf_fish_tts.voice_id", voice_id)
-            update_key("sf_fish_tts.custom_name", custom_name)
-        else:
-            voice_id = load_key("sf_fish_tts.voice_id")
+        with _CUSTOM_VOICE_LOCK:
+            log_name = load_key("sf_fish_tts.custom_name")
+            if log_name != custom_name:
+                # Get the merged reference audio and text
+                ref_audio, ref_text = get_ref_audio(task_df)
+                if ref_audio is None or ref_text is None:
+                    rprint(f"[red]Failed to get reference audio and text, falling back to preset mode")
+                    return siliconflow_fish_tts(text, save_as, mode="preset")
+
+                voice_id = create_custom_voice(ref_audio, ref_text, custom_name)
+                update_key("sf_fish_tts.voice_id", voice_id)
+                update_key("sf_fish_tts.custom_name", custom_name)
+            else:
+                voice_id = load_key("sf_fish_tts.voice_id")
         return siliconflow_fish_tts(text=text, save_path=save_as, mode="custom", voice_id=voice_id)
     elif MODE == "dynamic":
         ref_audio_path = f"{_AUDIO_REFERS_DIR}/{number}.wav"

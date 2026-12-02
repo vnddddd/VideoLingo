@@ -53,6 +53,7 @@ const OPTIONS = {
     ["fr", "FR Français"]
   ],
   "whisper.language": [
+    ["auto", "Auto 自动检测"],
     ["en", "us English"],
     ["zh", "简体中文"],
     ["es", "Español"],
@@ -96,10 +97,6 @@ const OPTIONS = {
     ["clone", "clone - 克隆原视频说话人"]
   ],
   "soniox_tts.voice": [
-    ["Maya", "Maya - 沉稳清晰、自然亲和（女）※仅 v1"],
-    ["Claire", "Claire - 干练清晰、精致亲切（女）※仅 v1"],
-    ["Noah", "Noah - 年轻明快、友好现代（男）※仅 v1"],
-    ["Jack", "Jack - 亲和自信、真诚上扬（男）※仅 v1"],
     ["Nina", "Nina - 明亮活泼、富有个性（女）"],
     ["Emma", "Emma - 顺滑自然、轻松从容（女）"],
     ["Grace", "Grace - 轻柔舒缓、温暖抚慰（女）"],
@@ -941,8 +938,7 @@ startButton.addEventListener("click", async () => {
     await refresh();
   } catch (error) {
     setStatus(error.message || String(error));
-  } finally {
-    await refresh();
+    startButton.disabled = false;
   }
 });
 
@@ -958,10 +954,10 @@ overlayButton.addEventListener("click", async () => {
       throw new Error(result.error || "切换音频失败");
     }
     renderState({ id: activeTabId, url: videoUrlEl.textContent, title: videoTitleEl.textContent }, result.job, result.playbackMode || "none");
+    await refresh();
   } catch (error) {
     setStatus(error.message || String(error));
-  } finally {
-    await refresh();
+    overlayButton.disabled = false;
   }
 });
 

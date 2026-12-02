@@ -22,14 +22,15 @@ def split_chunks_by_chars(chunk_size, max_i):
     chunk = ''
     sentence_count = 0
     for sentence in sentences:
-        if len(chunk) + len(sentence + '\n') > chunk_size or sentence_count == max_i:
+        if chunk and (len(chunk) + len(sentence + '\n') > chunk_size or sentence_count == max_i):
             chunks.append(chunk.strip())
             chunk = sentence + '\n'
             sentence_count = 1
         else:
             chunk += sentence + '\n'
             sentence_count += 1
-    chunks.append(chunk.strip())
+    if chunk.strip():
+        chunks.append(chunk.strip())
     return chunks
 
 # Get context from surrounding chunks
@@ -72,27 +73,24 @@ def translate_all():
                 progress.update(task, advance=1)
 
     results.sort(key=lambda x: x[0])  # Sort results based on original order
-    
+
     # 💾 Save results to lists and Excel file
     src_text, trans_text = [], []
+    results_by_index = {r[0]: r for r in results}
     for i, chunk in enumerate(chunks):
         chunk_lines = chunk.split('\n')
         src_text.extend(chunk_lines)
-        
-        # Calculate similarity between current chunk and translation results
-        chunk_text = ''.join(chunk_lines).lower()
-        matching_results = [(r, similar(''.join(r[1].split('\n')).lower(), chunk_text)) 
-                          for r in results]
-        best_match = max(matching_results, key=lambda x: x[1])
-        
-        # Check similarity and handle exceptions
-        if best_match[1] < 0.9:
-            console.print(f"[yellow]Warning: No matching translation found for chunk {i}[/yellow]")
-            raise ValueError(f"Translation matching failed (chunk {i})")
-        elif best_match[1] < 1.0:
-            console.print(f"[yellow]Warning: Similar match found (chunk {i}, similarity: {best_match[1]:.3f})[/yellow]")
-            
-        trans_text.extend(best_match[0][2].split('\n'))
+
+        matched = results_by_index.get(i)
+        if matched is None:
+            raise ValueError(f"Translation missing for chunk {i}")
+        trans_lines = matched[2].split('\n')
+        if len(trans_lines) != len(chunk_lines):
+            raise ValueError(
+                f"Translation line count mismatch for chunk {i}: "
+                f"expected {len(chunk_lines)}, got {len(trans_lines)}"
+            )
+        trans_text.extend(trans_lines)
     
     # Trim long translation text
     df_text = pd.read_excel(_2_CLEANED_CHUNKS)

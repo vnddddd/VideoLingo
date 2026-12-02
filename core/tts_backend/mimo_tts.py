@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import base64
 import json
+import threading
 from pathlib import Path
 
 import requests
@@ -62,11 +63,35 @@ SUPPORTED_MODELS = (
 # Helpers (config-free)
 # ---------------------------------------------------------------------------
 
+_DATAURL_CACHE: dict[tuple[str, int, int], str] = {}
+_DATAURL_LOCK = threading.Lock()
+
+
 def _wav_to_dataurl(wav_path: Path) -> str:
-    """Read a wav file and return ``data:audio/wav;base64,...`` dataURL."""
-    with open(wav_path, "rb") as f:
+    """Read a wav file and return ``data:audio/wav;base64,...`` dataURL (cached by mtime/size)."""
+    path = Path(wav_path)
+    try:
+        stat = path.stat()
+        cache_key = (str(path.resolve()), stat.st_mtime_ns, stat.st_size)
+    except OSError:
+        cache_key = None
+
+    if cache_key is not None:
+        with _DATAURL_LOCK:
+            cached = _DATAURL_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
+
+    with open(path, "rb") as f:
         b64 = base64.b64encode(f.read()).decode("ascii")
-    return f"data:audio/wav;base64,{b64}"
+    dataurl = f"data:audio/wav;base64,{b64}"
+
+    if cache_key is not None:
+        with _DATAURL_LOCK:
+            if len(_DATAURL_CACHE) >= 16:
+                _DATAURL_CACHE.pop(next(iter(_DATAURL_CACHE)))
+            _DATAURL_CACHE[cache_key] = dataurl
+    return dataurl
 
 
 def _build_payload(

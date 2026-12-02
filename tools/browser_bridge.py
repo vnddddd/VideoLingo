@@ -72,6 +72,10 @@ jobs_lock = threading.RLock()
 run_lock = threading.Lock()
 jobs: dict[str, dict[str, Any]] = {}
 config_lock = threading.RLock()
+_worker_wake = threading.Event()
+_worker_lock = threading.Lock()
+_worker_thread: threading.Thread | None = None
+_JOB_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
 PLUGIN_CONFIG_SCHEMA: dict[str, dict[str, Any]] = {
     "display_language": {"type": "str"},
@@ -411,22 +415,72 @@ def _set_job(job_id: str, **updates: Any) -> None:
             _persist_index_unlocked()
 
 
-def _write_json(handler: BaseHTTPRequestHandler, status: int, payload: Any) -> None:
+def _is_valid_job_id(job_id: str) -> bool:
+    return bool(job_id and _JOB_ID_RE.fullmatch(job_id) and job_id not in {".", ".."})
+
+
+def _is_extension_origin(origin: str) -> bool:
+    return origin.startswith("chrome-extension://")
+
+
+def _is_media_page_origin(origin: str) -> bool:
+    try:
+        parsed = urlparse(origin)
+    except Exception:
+        return False
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme != "https" or not host:
+        return False
+    return (
+        host == "youtu.be"
+        or host == "youtube.com"
+        or host.endswith(".youtube.com")
+        or host == "bilibili.com"
+        or host.endswith(".bilibili.com")
+    )
+
+
+def _is_media_delivery_path(parts: list[str]) -> bool:
+    return (
+        len(parts) == 3
+        and parts[0] == "jobs"
+        and _is_valid_job_id(parts[1])
+        and parts[2] in {PLUGIN_AUDIO_FILE, "dub.mp3", "dub.srt"}
+    )
+
+
+def _origin_allowed(origin: str, parts: list[str]) -> bool:
+    """Allow local non-browser clients and extension origins everywhere; restrict
+    YouTube/Bilibili page origins strictly to fetching dubbed audio/subtitles."""
+    if not origin:
+        return True
+    if _is_extension_origin(origin):
+        return True
+    if _is_media_delivery_path(parts) and _is_media_page_origin(origin):
+        return True
+    return False
+
+
+def _write_json(handler: BaseHTTPRequestHandler, status: int, payload: Any, *, allow_cors: bool = True) -> None:
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     handler.send_response(status)
     handler.send_header("Content-Type", "application/json; charset=utf-8")
     handler.send_header("Content-Length", str(len(body)))
-    _write_cors_headers(handler)
+    if allow_cors:
+        _write_cors_headers(handler)
     handler.end_headers()
     handler.wfile.write(body)
 
 
 def _write_cors_headers(handler: BaseHTTPRequestHandler) -> None:
-    handler.send_header("Access-Control-Allow-Origin", "*")
-    handler.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-    handler.send_header("Access-Control-Allow-Headers", "Content-Type")
-    handler.send_header("Access-Control-Allow-Private-Network", "true")
-    handler.send_header("Access-Control-Max-Age", "86400")
+    origin = (handler.headers.get("Origin") or "").strip()
+    if origin:
+        handler.send_header("Access-Control-Allow-Origin", origin)
+        handler.send_header("Vary", "Origin")
+        handler.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        handler.send_header("Access-Control-Allow-Headers", "Content-Type")
+        handler.send_header("Access-Control-Allow-Private-Network", "true")
+        handler.send_header("Access-Control-Max-Age", "86400")
 
 
 def _read_json(handler: BaseHTTPRequestHandler) -> dict[str, Any]:
@@ -569,22 +623,24 @@ def _store_job_cookies(job_id: str, cookies: list[dict[str, Any]]) -> Path | Non
     return cookie_path
 
 
+def _atomic_dump_config(yaml: Any, data: Any) -> None:
+    """Write config.yaml via a sibling temp file so concurrent readers or
+    interrupted writes never see a truncated YAML file."""
+    tmp_path = CONFIG_FILE.with_name(f"{CONFIG_FILE.name}.tmp")
+    with tmp_path.open("w", encoding="utf-8") as f:
+        yaml.dump(data, f)
+    os.replace(tmp_path, CONFIG_FILE)
+
+
 def _update_config_cookie_path(cookie_file: Path) -> None:
     """Update config.yaml without importing VideoLingo's heavy core package."""
     try:
-        _ensure_config_file()
-        from ruamel.yaml import YAML
-
-        yaml = YAML()
-        yaml.preserve_quotes = True
-        data = yaml.load(CONFIG_FILE.read_text(encoding="utf-8"))
-        if not isinstance(data, dict):
-            return
-        youtube = data.setdefault("youtube", {})
-        if isinstance(youtube, dict):
-            youtube["cookies_path"] = str(cookie_file)
-            with CONFIG_FILE.open("w", encoding="utf-8") as f:
-                yaml.dump(data, f)
+        with config_lock:
+            yaml, data = _load_config_yaml()
+            youtube = data.setdefault("youtube", {})
+            if isinstance(youtube, dict):
+                youtube["cookies_path"] = str(cookie_file)
+                _atomic_dump_config(yaml, data)
     except Exception as exc:  # noqa: BLE001
         print(f"[WARN] Failed to update config.yaml youtube.cookies_path: {exc}", flush=True)
 
@@ -701,8 +757,7 @@ def _save_plugin_config(payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
             yaml, data = _load_config_yaml()
             for key, value in coerced.items():
                 _set_nested(data, key, value)
-            with CONFIG_FILE.open("w", encoding="utf-8") as f:
-                yaml.dump(data, f)
+            _atomic_dump_config(yaml, data)
         return _read_plugin_config()
     except Exception as exc:  # noqa: BLE001
         return 500, {"ok": False, "error": f"Failed to save config.yaml: {exc}"}
@@ -757,6 +812,8 @@ def _get_speaker_preview(job_id: str) -> tuple[int, dict[str, Any]]:
 
 
 def _speaker_preview_file_path(job_id: str, filename: str) -> Path | None:
+    if not _is_valid_job_id(job_id):
+        return None
     if not re.fullmatch(r"spk_\d+\.(wav|txt)", filename):
         return None
     path = _job_preview_dir(job_id) / filename
@@ -766,6 +823,8 @@ def _speaker_preview_file_path(job_id: str, filename: str) -> Path | None:
 
 
 def _confirm_speaker_preview(job_id: str, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+    if not _is_valid_job_id(job_id):
+        return 400, {"ok": False, "error": "invalid job id"}
     picks = payload.get("picks")
     if not isinstance(picks, dict):
         return 400, {"ok": False, "error": "picks must be an object"}
@@ -777,26 +836,38 @@ def _confirm_speaker_preview(job_id: str, payload: dict[str, Any]) -> tuple[int,
         if job.get("status") != SPEAKER_WAITING_STATUS:
             return 409, {"ok": False, "error": "job is not waiting for speaker picks"}
 
+    # Avoid hanging the HTTP request for minutes while another job owns output/.
+    if not run_lock.acquire(timeout=5.0):
+        return 409, {
+            "ok": False,
+            "error": "Another job is currently using the pipeline workspace. Try submitting again in a moment.",
+        }
+    picks_file = _job_dir(job_id) / ".pending_picks.json"
     try:
-        with run_lock:
-            _restore_job_workspace(job_id)
-            from core import _3_speaker_preview
-
-            _3_speaker_preview.confirm_picks(picks)
-            _snapshot_output_to_job_workspace(job_id)
-            _set_job(
-                job_id,
-                status="queued",
-                phase="queued",
-                speaker_preview_confirmed_at=_now(),
-                finished_at=None,
-            )
-        _start_job_thread(job_id)
-        with jobs_lock:
-            updated = jobs.get(job_id)
-        return 202, {"ok": True, "job": _public_job(updated) if updated else None}
+        _restore_job_workspace(job_id)
+        picks_file.parent.mkdir(parents=True, exist_ok=True)
+        picks_file.write_text(json.dumps(picks, ensure_ascii=False), encoding="utf-8")
+        log_file = LOGS_DIR / f"{job_id}.log"
+        LOGS_DIR.mkdir(parents=True, exist_ok=True)
+        _run_split_pipeline(["confirm-speaker-picks", str(picks_file)], log_file)
+        _snapshot_output_to_job_workspace(job_id)
+        _set_job(
+            job_id,
+            status="queued",
+            phase="queued",
+            speaker_preview_confirmed_at=_now(),
+            finished_at=None,
+        )
     except Exception as exc:  # noqa: BLE001
         return 500, {"ok": False, "error": f"Failed to confirm speaker picks: {exc}"}
+    finally:
+        picks_file.unlink(missing_ok=True)
+        run_lock.release()
+
+    _start_job_thread(job_id)
+    with jobs_lock:
+        updated = jobs.get(job_id)
+    return 202, {"ok": True, "job": _public_job(updated) if updated else None}
 
 
 def _copy_outputs(job_id: str) -> dict[str, str]:
@@ -933,28 +1004,46 @@ def _run_job(job_id: str) -> None:
             _set_job(job_id, status="error", phase="error", error=error, finished_at=_now())
 
 
-def _start_job_thread(job_id: str) -> None:
+def _next_queued_job_id() -> str | None:
     with jobs_lock:
-        job = jobs.get(job_id)
-        if not job:
-            return
-        thread = job.get("thread")
-        if thread is not None and thread.is_alive():
-            return
-        thread = threading.Thread(target=_run_job, args=(job_id,), name=f"browser-job-{job_id}", daemon=True)
-        job["thread"] = thread
-    thread.start()
-
-
-def _start_queued_jobs() -> None:
-    with jobs_lock:
-        job_ids = [
-            str(job["id"])
+        queued = [
+            job
             for job in sorted(jobs.values(), key=lambda item: item.get("created_at", 0))
             if job.get("status") == "queued"
         ]
-    for job_id in job_ids:
-        _start_job_thread(job_id)
+        return str(queued[0]["id"]) if queued else None
+
+
+def _worker_loop() -> None:
+    """Single FIFO worker thread so queued jobs run in strict created_at order."""
+    while True:
+        job_id = _next_queued_job_id()
+        if job_id is None:
+            _worker_wake.wait(timeout=1.0)
+            _worker_wake.clear()
+            continue
+        _run_job(job_id)
+
+
+def _ensure_worker_started() -> None:
+    global _worker_thread
+    with _worker_lock:
+        if _worker_thread is None or not _worker_thread.is_alive():
+            _worker_thread = threading.Thread(
+                target=_worker_loop, name="browser-job-worker", daemon=True
+            )
+            _worker_thread.start()
+
+
+def _start_job_thread(job_id: str) -> None:
+    _ensure_worker_started()
+    _worker_wake.set()
+
+
+def _start_queued_jobs() -> None:
+    if _next_queued_job_id() is not None:
+        _ensure_worker_started()
+        _worker_wake.set()
 
 
 def _lookup_job(url: str) -> tuple[int, dict[str, Any]]:
@@ -1033,6 +1122,8 @@ def _start_job(payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
 
 
 def _job_file_path(job_id: str, filename: str) -> Path | None:
+    if not _is_valid_job_id(job_id):
+        return None
     allowed = {
         "dub.mp3": JOBS_DIR / job_id / "dub.mp3",
         PLUGIN_AUDIO_FILE: JOBS_DIR / job_id / PLUGIN_AUDIO_FILE,
@@ -1051,7 +1142,18 @@ class BridgeHandler(BaseHTTPRequestHandler):
     def log_message(self, fmt: str, *args: Any) -> None:
         print(f"[{self.log_date_time_string()}] {fmt % args}")
 
+    def _reject_disallowed_origin(self, parts: list[str]) -> bool:
+        origin = (self.headers.get("Origin") or "").strip()
+        if _origin_allowed(origin, parts):
+            return False
+        _write_json(self, 403, {"ok": False, "error": "Origin not allowed"}, allow_cors=False)
+        return True
+
     def do_OPTIONS(self) -> None:  # noqa: N802
+        parsed = urlparse(self.path)
+        parts = [part for part in parsed.path.split("/") if part]
+        if self._reject_disallowed_origin(parts):
+            return
         self.send_response(204)
         _write_cors_headers(self)
         self.end_headers()
@@ -1059,6 +1161,8 @@ class BridgeHandler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:  # noqa: N802
         parsed = urlparse(self.path)
         parts = [part for part in parsed.path.split("/") if part]
+        if self._reject_disallowed_origin(parts):
+            return
 
         if parsed.path == "/health":
             active = _active_job()
@@ -1140,6 +1244,8 @@ class BridgeHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:  # noqa: N802
         parsed = urlparse(self.path)
         parts = [part for part in parsed.path.split("/") if part]
+        if self._reject_disallowed_origin(parts):
+            return
 
         try:
             payload = _read_json(self)

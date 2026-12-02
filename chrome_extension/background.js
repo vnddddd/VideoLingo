@@ -1,7 +1,49 @@
 const BRIDGE_ORIGIN = "http://127.0.0.1:8765";
 const POLL_ALARM = "videolingo-poll";
 const CONTENT_PROTOCOL_VERSION = 2;
+const TAB_PREFS_STORAGE_KEY = "videolingoTabDubPrefs";
 const tabDubPrefs = new Map();
+let tabPrefsLoaded = null;
+
+async function ensureTabPrefsLoaded() {
+  if (!tabPrefsLoaded) {
+    tabPrefsLoaded = (async () => {
+      try {
+        const store = chrome.storage?.session || chrome.storage?.local;
+        if (!store) {
+          return;
+        }
+        const items = await store.get(TAB_PREFS_STORAGE_KEY);
+        const saved = items?.[TAB_PREFS_STORAGE_KEY];
+        if (saved && typeof saved === "object") {
+          for (const [key, pref] of Object.entries(saved)) {
+            const tabId = Number(key);
+            if (Number.isFinite(tabId) && pref && typeof pref === "object") {
+              tabDubPrefs.set(tabId, pref);
+            }
+          }
+        }
+      } catch {
+      }
+    })();
+  }
+  return tabPrefsLoaded;
+}
+
+async function persistTabPrefs() {
+  try {
+    const store = chrome.storage?.session || chrome.storage?.local;
+    if (!store) {
+      return;
+    }
+    const serialized = {};
+    for (const [tabId, pref] of tabDubPrefs.entries()) {
+      serialized[String(tabId)] = pref;
+    }
+    await store.set({ [TAB_PREFS_STORAGE_KEY]: serialized });
+  } catch {
+  }
+}
 
 function isYouTubeHost(host) {
   return host === "youtu.be" || host === "youtube.com" || host.endsWith(".youtube.com");
@@ -61,30 +103,39 @@ function isSupportedVideoUrl(url) {
   return Boolean(videoIdFromUrl(url));
 }
 
-function clearTabPreference(tabId) {
-  tabDubPrefs.delete(tabId);
+async function clearTabPreference(tabId) {
+  await ensureTabPrefsLoaded();
+  if (tabDubPrefs.delete(tabId)) {
+    await persistTabPrefs();
+  }
 }
 
-function isDubDisabledForTab(tabId, videoId) {
+async function isDubDisabledForTab(tabId, videoId) {
+  await ensureTabPrefsLoaded();
   const pref = tabDubPrefs.get(tabId);
   if (!pref) {
     return false;
   }
   if (pref.videoId !== videoId) {
     tabDubPrefs.delete(tabId);
+    await persistTabPrefs();
     return false;
   }
   return pref.disabled === true;
 }
 
-function setDubDisabledForTab(tabId, videoId, disabled) {
+async function setDubDisabledForTab(tabId, videoId, disabled) {
+  await ensureTabPrefsLoaded();
   if (disabled) {
     tabDubPrefs.set(tabId, { videoId, disabled: true });
+    await persistTabPrefs();
     return;
   }
   const pref = tabDubPrefs.get(tabId);
   if (!pref || pref.videoId === videoId) {
-    tabDubPrefs.delete(tabId);
+    if (tabDubPrefs.delete(tabId)) {
+      await persistTabPrefs();
+    }
   }
 }
 
@@ -195,7 +246,7 @@ async function syncTabWithCache(tabId, url) {
   const videoId = url ? videoIdFromUrl(url) : "";
   if (!tabId || !url || !videoId) {
     if (tabId) {
-      clearTabPreference(tabId);
+      await clearTabPreference(tabId);
       await stopOverlayToTab(tabId).catch(() => {});
     }
     return null;
@@ -210,7 +261,7 @@ async function syncTabWithCache(tabId, url) {
 
   const job = lookup.job || null;
   if (job && job.status === "done") {
-    if (isDubDisabledForTab(tabId, videoId)) {
+    if (await isDubDisabledForTab(tabId, videoId)) {
       await stopOverlayToTab(tabId).catch(() => {});
     } else {
       await applyOverlayToTab(tabId, job).catch(() => {});
@@ -262,7 +313,7 @@ async function startCurrentTabJob(tabId) {
   const job = { ...body, tabId: tab.id, pageUrl: tab.url, pageTitle: tab.title || "" };
   await chrome.alarms.create(POLL_ALARM, { periodInMinutes: 1 });
   if (job.status === "done") {
-    setDubDisabledForTab(tab.id, videoIdFromUrl(tab.url), false);
+    await setDubDisabledForTab(tab.id, videoIdFromUrl(tab.url), false);
     await applyOverlayToTab(tab.id, job).catch(() => {});
   } else {
     await stopOverlayToTab(tab.id).catch(() => {});
@@ -281,7 +332,7 @@ async function pollCurrentTab(tabId) {
   }
   if (job && job.status === "done" && tab.id) {
     const videoId = videoIdFromUrl(tab.url);
-    if (isDubDisabledForTab(tab.id, videoId)) {
+    if (await isDubDisabledForTab(tab.id, videoId)) {
       await stopOverlayToTab(tab.id).catch(() => {});
     } else {
       await applyOverlayToTab(tab.id, job).catch(() => {});
@@ -300,13 +351,13 @@ async function toggleCurrentDub(tabId) {
     throw new Error("This video has no completed VideoLingo dub yet");
   }
   const videoId = videoIdFromUrl(tab.url);
-  const disabled = isDubDisabledForTab(tab.id, videoId);
+  const disabled = await isDubDisabledForTab(tab.id, videoId);
   if (disabled) {
-    setDubDisabledForTab(tab.id, videoId, false);
+    await setDubDisabledForTab(tab.id, videoId, false);
     await applyOverlayToTab(tab.id, job);
     return { job, playbackMode: "dub" };
   }
-  setDubDisabledForTab(tab.id, videoId, true);
+  await setDubDisabledForTab(tab.id, videoId, true);
   await stopOverlayToTab(tab.id);
   return { job, playbackMode: "original" };
 }
@@ -328,7 +379,7 @@ chrome.tabs.onActivated.addListener(({ tabId }) => {
 chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
   const url = changeInfo.url || tab.url || "";
   if (changeInfo.status === "loading") {
-    clearTabPreference(tabId);
+    clearTabPreference(tabId).catch(() => {});
   }
   if ((changeInfo.url || changeInfo.status === "complete") && isSupportedSiteUrl(url)) {
     syncTabWithCache(tabId, url).catch(() => {});
@@ -336,7 +387,7 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
 });
 
 chrome.tabs.onRemoved.addListener((tabId) => {
-  clearTabPreference(tabId);
+  clearTabPreference(tabId).catch(() => {});
 });
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
@@ -345,7 +396,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       const tabId = sender.tab?.id;
       if (tabId && message.url) {
         if (message.initial) {
-          clearTabPreference(tabId);
+          await clearTabPreference(tabId);
         }
         const job = await syncTabWithCache(tabId, message.url);
         sendResponse({ ok: true, job });
@@ -361,7 +412,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       if (tab && tab.url && isSupportedVideoUrl(tab.url)) {
         job = await jobForTab(tab).catch(() => null);
         if (job && job.status === "done") {
-          playbackMode = isDubDisabledForTab(tab.id, videoIdFromUrl(tab.url)) ? "original" : "dub";
+          playbackMode = (await isDubDisabledForTab(tab.id, videoIdFromUrl(tab.url))) ? "original" : "dub";
         }
       }
       sendResponse({ ok: true, tab, job, playbackMode });

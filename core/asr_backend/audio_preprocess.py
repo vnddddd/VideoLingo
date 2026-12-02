@@ -1,10 +1,10 @@
+import math
 import os, subprocess
 import pandas as pd
 from typing import Dict, List, Tuple
 from pydub import AudioSegment
 from core.utils import *
 from core.utils.models import *
-from pydub import AudioSegment
 from pydub.silence import detect_silence
 from pydub.utils import mediainfo
 from rich import print as rprint
@@ -21,22 +21,26 @@ def _ffmpeg_has_encoder(encoder_name: str) -> bool:
 
 def normalize_audio_volume(audio_path, output_path, target_db = -20.0, format = "wav"):
     audio = AudioSegment.from_file(audio_path)
+    if not math.isfinite(audio.dBFS):
+        audio.export(output_path, format=format)
+        rprint("[yellow]⚠️ Audio is completely silent; skipped volume gain normalization[/yellow]")
+        return output_path
     change_in_dBFS = target_db - audio.dBFS
     normalized_audio = audio.apply_gain(change_in_dBFS)
     normalized_audio.export(output_path, format=format)
     rprint(f"[green]✅ Audio normalized from {audio.dBFS:.1f}dB to {target_db:.1f}dB[/green]")
     return output_path
 
-def convert_video_to_audio(video_file: str):
-    os.makedirs(_AUDIO_DIR, exist_ok=True)
-    if not os.path.exists(_RAW_AUDIO_FILE):
+def convert_video_to_audio(video_file: str, output_path: str = _RAW_AUDIO_FILE):
+    os.makedirs(os.path.dirname(output_path) or _AUDIO_DIR, exist_ok=True)
+    if not os.path.exists(output_path):
         rprint(f"[blue]🎬➡️🎵 Converting to high quality audio with FFmpeg ......[/blue]")
         if _ffmpeg_has_encoder('libmp3lame'):
             cmd = [
                 'ffmpeg', '-y', '-i', video_file, '-vn',
                 '-c:a', 'libmp3lame', '-b:a', '32k',
                 '-ar', '16000', '-ac', '1',
-                '-metadata', 'encoding=UTF-8', _RAW_AUDIO_FILE
+                '-metadata', 'encoding=UTF-8', output_path
             ]
         else:
             # Fallback: conda-forge ffmpeg often lacks libmp3lame.
@@ -47,10 +51,10 @@ def convert_video_to_audio(video_file: str):
             cmd = [
                 'ffmpeg', '-y', '-i', video_file, '-vn',
                 '-c:a', 'pcm_s16le', '-ar', '16000', '-ac', '1',
-                '-f', 'wav', _RAW_AUDIO_FILE
+                '-f', 'wav', output_path
             ]
         subprocess.run(cmd, check=True, stderr=subprocess.PIPE)
-        rprint(f"[green]🎬➡️🎵 Converted <{video_file}> to <{_RAW_AUDIO_FILE}> with FFmpeg\n[/green]")
+        rprint(f"[green]🎬➡️🎵 Converted <{video_file}> to <{output_path}> with FFmpeg\n[/green]")
 
 def get_audio_duration(audio_file: str) -> float:
     """Get the duration of an audio file using ffmpeg."""
@@ -145,14 +149,16 @@ def process_transcription(result: Dict) -> pd.DataFrame:
                     else:
                         raise Exception(f"No next word with timestamp found for the current word : {word}")
             else:
-                # Normal case, with start and end times
+                # Normal case, with start and/or end times
+                start_val = word.get('start', all_words[-1]['end'] if all_words else 0)
+                end_val = word.get('end', start_val)
                 word_dict = {
                     'text': f'{word["word"]}',
-                    'start': word.get('start', all_words[-1]['end'] if all_words else 0),
-                    'end': word['end'],
+                    'start': start_val,
+                    'end': end_val,
                     'speaker_id': speaker_id
                 }
-                
+
                 all_words.append(word_dict)
     
     return pd.DataFrame(all_words)

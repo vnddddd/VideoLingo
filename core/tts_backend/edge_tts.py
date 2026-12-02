@@ -1,12 +1,12 @@
 from pathlib import Path
-import edge_tts
-from core.utils import *
 import subprocess
+from pydub import AudioSegment
+from core.utils import *
 
 # Available voices can be listed using edge-tts --list-voices command
 # Common English voices:
 # en-US-JennyNeural - Female
-# en-US-GuyNeural - Male  
+# en-US-GuyNeural - Male
 # en-GB-SoniaNeural - Female British
 # Common Chinese voices:
 # zh-CN-XiaoxiaoNeural - Female
@@ -25,13 +25,21 @@ def edge_tts(text, save_path, voice_cfg=None):
         voice = voice_cfg["voice"]
     else:
         voice = edge_set.get("voice", "en-US-JennyNeural")
-    
+
     # Create output directory if it doesn't exist
     speech_file_path = Path(save_path)
     speech_file_path.parent.mkdir(parents=True, exist_ok=True)
-    
-    cmd = ["edge-tts", "--voice", voice, "--text", text, "--write-media", str(speech_file_path)]
-    subprocess.run(cmd, check=True, timeout=load_timeout("tts", 60))
+
+    # edge-tts always outputs MP3 bytes regardless of the file extension, whereas
+    # the downstream pipeline validates clips with Python's `wave` module.
+    raw_mp3_path = speech_file_path.with_suffix(".edge_tmp.mp3")
+    try:
+        cmd = ["edge-tts", "--voice", voice, "--text", text, "--write-media", str(raw_mp3_path)]
+        subprocess.run(cmd, check=True, timeout=load_timeout("tts", 60))
+        seg = AudioSegment.from_file(str(raw_mp3_path))
+        seg.export(str(speech_file_path), format="wav")
+    finally:
+        raw_mp3_path.unlink(missing_ok=True)
     print(f"Audio saved to {speech_file_path}")
 
 if __name__ == "__main__":

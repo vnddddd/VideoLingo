@@ -65,11 +65,18 @@ def detect_best_encoder():
     return 'cpu'
 
 
-# Map libx264 presets to QSV preset names (mostly identical, normalize edge cases)
+# Map libx264 presets to QSV / NVENC preset names
 _QSV_PRESET_MAP = {
     'ultrafast': 'veryfast', 'superfast': 'veryfast',
     'veryfast': 'veryfast', 'faster': 'faster', 'fast': 'fast',
     'medium': 'medium', 'slow': 'slow', 'slower': 'slower', 'veryslow': 'veryslow',
+}
+# Modern FFmpeg h264_nvenc expects p1..p7 and rejects x264 names like veryfast/ultrafast.
+_NVENC_PRESET_MAP = {
+    'ultrafast': 'p1', 'superfast': 'p1', 'veryfast': 'p2',
+    'faster': 'p3', 'fast': 'p4', 'medium': 'p5',
+    'slow': 'p6', 'slower': 'p7', 'veryslow': 'p7',
+    'p1': 'p1', 'p2': 'p2', 'p3': 'p3', 'p4': 'p4', 'p5': 'p5', 'p6': 'p6', 'p7': 'p7',
 }
 
 
@@ -95,11 +102,12 @@ def get_video_encoder_args():
         hwaccel = detect_best_encoder()
 
     if hwaccel == 'nvenc':
+        nvenc_preset = _NVENC_PRESET_MAP.get(preset, 'p5')
         # -async_depth lets the encoder buffer multiple frames in flight so
         # the GPU keeps working while the CPU is busy with the next filter
         # pass (libass / scale / pad). Without it the encoder idles half the
         # time waiting for the next frame.
-        return ['-c:v', 'h264_nvenc', '-preset', preset, '-cq', quality,
+        return ['-c:v', 'h264_nvenc', '-preset', nvenc_preset, '-cq', quality,
                 '-async_depth', '4'], 'nvenc'
 
     if hwaccel == 'qsv':

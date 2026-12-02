@@ -27,10 +27,10 @@ def find_split_positions(original, modified):
     for i in range(len(parts) - 1):
         max_similarity = 0
         best_split = None
+        modified_left = joiner.join(parts[i].split())
 
         for j in range(start, len(original)):
             original_left = original[start:j]
-            modified_left = joiner.join(parts[i].split())
 
             left_similarity = SequenceMatcher(None, original_left, modified_left).ratio()
 
@@ -52,13 +52,15 @@ def split_sentence(sentence, num_parts, word_limit=20, index=-1, retry_attempt=0
     """Split a long sentence using GPT and return the result as a string."""
     split_prompt = get_split_prompt(sentence, num_parts, word_limit)
     def valid_split(response_data):
+        if not isinstance(response_data, dict) or "choice" not in response_data:
+            return {"status": "error", "message": "Missing required key: `choice`"}
         choice = response_data["choice"]
         if f'split{choice}' not in response_data:
             return {"status": "error", "message": "Missing required key: `split`"}
-        if "[br]" not in response_data[f"split{choice}"]:
+        if "[br]" not in str(response_data[f"split{choice}"]):
             return {"status": "error", "message": "Split failed, no [br] found"}
         return {"status": "success", "message": "Split completed"}
-    
+
     with diagnostic_step("llm.request", sentence_index=index, pass_number=retry_attempt + 1,
                          input_chars=len(sentence), requested_parts=num_parts):
         response_data = ask_gpt(split_prompt + " " * retry_attempt, resp_type='json', valid_def=valid_split, log_title='split_by_meaning')
@@ -66,15 +68,19 @@ def split_sentence(sentence, num_parts, word_limit=20, index=-1, retry_attempt=0
     best_split = response_data[f"split{choice}"]
     with diagnostic_step("llm.align_split", sentence_index=index):
         split_points = find_split_positions(sentence, best_split)
-    # split the sentence based on the split points
-    for i, split_point in enumerate(split_points):
-        if i == 0:
-            best_split = sentence[:split_point] + '\n' + sentence[split_point:]
-        else:
-            parts = best_split.split('\n')
-            last_part = parts[-1]
-            parts[-1] = last_part[:split_point - split_points[i-1]] + '\n' + last_part[split_point - split_points[i-1]:]
-            best_split = '\n'.join(parts)
+    # split the sentence based on the split points; never leak raw [br] markers
+    # if no alignment point was found.
+    if not split_points:
+        best_split = sentence
+    else:
+        for i, split_point in enumerate(split_points):
+            if i == 0:
+                best_split = sentence[:split_point] + '\n' + sentence[split_point:]
+            else:
+                parts = best_split.split('\n')
+                last_part = parts[-1]
+                parts[-1] = last_part[:split_point - split_points[i-1]] + '\n' + last_part[split_point - split_points[i-1]:]
+                best_split = '\n'.join(parts)
     with diagnostic_step("llm.console_output", sentence_index=index):
         if index != -1:
             console.print(f'[green]✅ Sentence {index} has been successfully split[/green]')
