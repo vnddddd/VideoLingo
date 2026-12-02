@@ -1,5 +1,6 @@
 import math
 import os, subprocess
+import wave
 import pandas as pd
 from typing import Dict, List, Tuple
 from pydub import AudioSegment
@@ -57,12 +58,31 @@ def convert_video_to_audio(video_file: str, output_path: str = _RAW_AUDIO_FILE):
         rprint(f"[green]🎬➡️🎵 Converted <{video_file}> to <{output_path}> with FFmpeg\n[/green]")
 
 def get_audio_duration(audio_file: str) -> float:
-    """Get the duration of an audio file using ffmpeg."""
-    cmd = ['ffmpeg', '-i', audio_file]
+    """Get the duration of an audio file in seconds.
+
+    Fast-path: read standard PCM WAV headers directly via Python's ``wave``
+    module (~0.2ms, zero subprocess overhead vs ~100ms per ffmpeg spawn on
+    Windows). Falls back to ``ffmpeg -i`` for non-WAV formats (mp3, m4a, ...).
+    """
+    path = str(audio_file)
+    if not os.path.exists(path):
+        return 0.0
+
+    # Try pure-Python WAV header read first (works regardless of extension if RIFF PCM)
+    try:
+        with wave.open(path, 'rb') as wf:
+            frames = wf.getnframes()
+            rate = wf.getframerate()
+            if rate > 0:
+                return frames / float(rate)
+    except (wave.Error, EOFError, OSError):
+        pass
+
+    cmd = ['ffmpeg', '-i', path]
     process = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     _, stderr = process.communicate()
     output = stderr.decode('utf-8', errors='ignore')
-    
+
     try:
         duration_str = [line for line in output.split('\n') if 'Duration' in line][0]
         duration_parts = duration_str.split('Duration: ')[1].split(',')[0].split(':')

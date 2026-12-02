@@ -1,3 +1,4 @@
+import importlib.util
 import threading
 import wave
 from functools import lru_cache
@@ -41,7 +42,7 @@ def ensure_non_empty_wav(audio_file: str) -> None:
 
 @lru_cache(maxsize=1)
 def _get_tts_vad_model():
-    """Load silero-vad eagerly on first use (no dBFS fallback exists)."""
+    """Load silero-vad eagerly on first use, preferring ONNX Runtime when available."""
     try:
         from silero_vad import load_silero_vad
     except ImportError as e:
@@ -49,6 +50,11 @@ def _get_tts_vad_model():
             "silero-vad is required for TTS post-trimming but is not installed. "
             "Install it with: pip install -r requirements.txt  (or: pip install silero-vad torch)."
         ) from e
+    if importlib.util.find_spec("onnxruntime") is not None:
+        try:
+            return load_silero_vad(onnx=True)
+        except Exception as exc:  # noqa: BLE001
+            rprint(f"[yellow]silero-vad ONNX init failed ({exc}); falling back to PyTorch[/yellow]")
     return load_silero_vad()
 
 

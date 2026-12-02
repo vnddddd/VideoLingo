@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""D - run, watch, repeat.
+r"""D - run, watch, repeat.
 
 Processes a flat folder of videos one after another in NATURAL FILENAME order
 (1.1, 1.2, ... 10.6) so a finished episode can be watched while the next one
@@ -33,6 +33,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import datetime as dt
 import hashlib
 import os
@@ -55,6 +56,7 @@ for _stream in (sys.stdout, sys.stderr):
             pass
 
 OUTPUT = PROJECT_ROOT / "output"
+PREFETCH_DIR = PROJECT_ROOT / ".prefetch_next"
 RUNNER = PROJECT_ROOT / "tools" / "run_full_audio.py"
 FAILED_DIR = PROJECT_ROOT / ".failed"
 LOGS = PROJECT_ROOT / "logs"
@@ -233,13 +235,43 @@ def has_quota_error(text: str) -> bool:
     return any(marker in low for marker in QUOTA_MARKERS)
 
 
-def run_one(video: Path, log_file: Path) -> tuple[bool, float, str]:
-    """Run the full project pipeline for one video. Returns (ok, seconds, tail)."""
-    started = time.time()
+def prefetch_next_video(video: Path) -> bool:
+    """Copy the next episode and extract its raw.mp3 into an isolated folder.
 
+    Runs in the background while the current episode waits on cloud ASR/LLM/TTS
+    APIs. Touches neither ``output/`` nor ``config.yaml``, so there is zero
+    shared-state contention with the active run.
+    """
+    try:
+        PREFETCH_DIR.mkdir(exist_ok=True)
+        clear_dir(PREFETCH_DIR)
+        staged_video = PREFETCH_DIR / video.name
+        shutil.copy2(video, staged_video)
+        raw_audio = PREFETCH_DIR / "audio" / "raw.mp3"
+        from core.asr_backend.audio_preprocess import convert_video_to_audio
+
+        convert_video_to_audio(str(staged_video), output_path=str(raw_audio))
+        return staged_video.is_file() and raw_audio.is_file() and raw_audio.stat().st_size > 0
+    except Exception as exc:  # noqa: BLE001 - prefetch is purely opportunistic
+        log(f"    [prefetch] skipped for {video.name}: {exc}")
+        clear_dir(PREFETCH_DIR)
+        return False
+
+
+def _stage_into_output(video: Path, prefetched: bool) -> None:
     OUTPUT.mkdir(exist_ok=True)
     clear_dir(OUTPUT)
+    if prefetched and (PREFETCH_DIR / video.name).is_file() and (PREFETCH_DIR / "audio" / "raw.mp3").is_file():
+        for child in list(PREFETCH_DIR.iterdir()):
+            shutil.move(str(child), str(OUTPUT / child.name))
+        log("    [prefetch] hit: reused pre-extracted audio and staged video")
+        return
     shutil.copy2(video, OUTPUT / video.name)
+
+
+def run_one_already_staged(video: Path, log_file: Path) -> tuple[bool, float, str]:
+    """Run tools/run_full_audio.py assuming ``output/`` already holds ``video``."""
+    started = time.time()
 
     env = {**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1"}
     tail: list[str] = []
@@ -278,6 +310,12 @@ def run_one(video: Path, log_file: Path) -> tuple[bool, float, str]:
     return ok, elapsed, "\n".join(tail[-15:])
 
 
+def run_one(video: Path, log_file: Path, *, prefetched: bool = False) -> tuple[bool, float, str]:
+    """Stage ``video`` into ``output/`` and run the full pipeline."""
+    _stage_into_output(video, prefetched=prefetched)
+    return run_one_already_staged(video, log_file)
+
+
 def quarantine(video: Path) -> None:
     """Move a failed run's output aside so the next video starts clean."""
     # Remove the copied source video first; the original is untouched in --root,
@@ -313,6 +351,8 @@ def main() -> int:
     ap.add_argument("--folder-order", default=None,
                     help="comma-separated sub-folder names to run first, in that order; "
                          "any folder not listed follows in natural order")
+    ap.add_argument("--no-prefetch", action="store_true",
+                    help="disable background staging + audio extraction of the next video")
     args = ap.parse_args()
 
     root = Path(args.root)
@@ -364,36 +404,64 @@ def main() -> int:
     done: list[tuple[str, float, float]] = []
     failed: list[str] = []
     stopped = ""
+    prefetch_enabled = not args.no_prefetch and not args.dry_run and len(todo) > 1
+    prefetch_pool = ThreadPoolExecutor(max_workers=1) if prefetch_enabled else None
+    pending_prefetch: tuple[Path, object] | None = None
 
-    for index, (video, seconds) in enumerate(todo, 1):
-        log("=" * 72)
-        shown = video.relative_to(root) if video.parent != root else video.name
-        log(f"[{index}/{len(todo)}] {shown}  ({seconds / 60:.1f} min)")
-        log("=" * 72)
-        if args.dry_run:
-            log("  [dry] would run the full pipeline and export audio + subtitles")
-            continue
+    try:
+        for index, (video, seconds) in enumerate(todo, 1):
+            log("=" * 72)
+            shown = video.relative_to(root) if video.parent != root else video.name
+            log(f"[{index}/{len(todo)}] {shown}  ({seconds / 60:.1f} min)")
+            log("=" * 72)
+            if args.dry_run:
+                log("  [dry] would run the full pipeline and export audio + subtitles")
+                continue
 
-        ok, elapsed, tail_text = run_one(video, log_file)
-        if not ok:
-            log(f"  FAILED after {elapsed / 60:.1f} min")
-            if has_quota_error(tail_text):
-                log("  translation/TTS quota exhausted -- stopping the whole batch.")
+            prefetched_ready = False
+            if pending_prefetch is not None:
+                pf_video, pf_future = pending_prefetch
+                pending_prefetch = None
+                try:
+                    ok_pf = bool(pf_future.result())
+                    prefetched_ready = ok_pf and pf_video == video
+                except Exception:
+                    prefetched_ready = False
+
+            # Stage the current video FIRST, then start background prefetch of the next
+            # episode so PREFETCH_DIR is empty before the next prefetch writes into it.
+            _stage_into_output(video, prefetched=prefetched_ready)
+            if prefetch_pool is not None and index < len(todo):
+                next_video = todo[index][0]
+                pending_prefetch = (next_video, prefetch_pool.submit(prefetch_next_video, next_video))
+
+            ok, elapsed, tail_text = run_one_already_staged(video, log_file)
+            if not ok:
+                log(f"  FAILED after {elapsed / 60:.1f} min")
+                if has_quota_error(tail_text):
+                    log("  translation/TTS quota exhausted -- stopping the whole batch.")
+                    quarantine(video)
+                    failed.append(f"{video.name} (quota)")
+                    stopped = "quota"
+                    break
+                for line in tail_text.splitlines()[-12:]:
+                    log(f"    {line}")
                 quarantine(video)
-                failed.append(f"{video.name} (quota)")
-                stopped = "quota"
-                break
-            for line in tail_text.splitlines()[-12:]:
-                log(f"    {line}")
-            quarantine(video)
-            failed.append(video.name)
-            continue
+                failed.append(video.name)
+                continue
 
-        written = export_deliverables(video)
-        log("  exported: " + ", ".join(p.name for p in written))
-        clear_dir(OUTPUT)
-        done.append((video.name, elapsed, seconds))
-        log(f"  OK in {elapsed / 60:.1f} min")
+            written = export_deliverables(video)
+            log("  exported: " + ", ".join(p.name for p in written))
+            clear_dir(OUTPUT)
+            done.append((video.name, elapsed, seconds))
+            log(f"  OK in {elapsed / 60:.1f} min")
+    finally:
+        if prefetch_pool is not None:
+            if pending_prefetch is not None:
+                pending_prefetch[1].cancel()
+            prefetch_pool.shutdown(wait=True)
+        if PREFETCH_DIR.is_dir():
+            shutil.rmtree(PREFETCH_DIR, ignore_errors=True)
 
     log("")
     log("=" * 72)

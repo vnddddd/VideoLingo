@@ -1,5 +1,6 @@
 import datetime
 import re
+import threading
 import pandas as pd
 from rich.console import Console
 from rich.panel import Panel
@@ -13,6 +14,7 @@ console = Console()
 TRANS_SUBS_FOR_AUDIO_FILE = 'output/audio/trans_subs_for_audio.srt'
 SRC_SUBS_FOR_AUDIO_FILE = 'output/audio/src_subs_for_audio.srt'
 ESTIMATOR = None
+_ESTIMATOR_LOCK = threading.Lock()
 
 def clean_dubbing_text(text: str) -> str:
     """Keep parenthesized speech/formulas, even when split across subtitles."""
@@ -23,7 +25,9 @@ def clean_dubbing_text(text: str) -> str:
 def check_len_then_trim(text, duration):
     global ESTIMATOR
     if ESTIMATOR is None:
-        ESTIMATOR = init_estimator()
+        with _ESTIMATOR_LOCK:
+            if ESTIMATOR is None:
+                ESTIMATOR = init_estimator()
     speed_factor = load_key("speed_factor")
     estimated_duration = estimate_duration(text, ESTIMATOR) / speed_factor['max']
     

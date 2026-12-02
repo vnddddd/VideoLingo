@@ -185,6 +185,7 @@ output_bak_*/
 output_broken_*/
 .failed/
 .backup_*/
+.prefetch_next/
 *_~*
 .venv/
 .idea/

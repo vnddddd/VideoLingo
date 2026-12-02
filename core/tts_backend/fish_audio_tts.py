@@ -39,7 +39,7 @@ from pathlib import Path
 import requests
 from pydub import AudioSegment
 
-from core.utils import load_key, except_handler, load_timeout, rprint
+from core.utils import load_key, except_handler, load_timeout, rprint, get_http_session
 from core.utils.models import _AUDIO_REFERS_DIR
 
 _API_URL = "https://api.fish.audio/v1/tts"
@@ -470,7 +470,7 @@ def list_voice_models(api_key=None) -> list:
 def delete_voice_model(model_id: str, api_key=None) -> None:
     """Delete one voice model owned by this account."""
     api_key = api_key or _load_api_key()
-    resp = requests.delete(
+    resp = get_http_session().delete(
         f"{_MODEL_API_URL}/{model_id}",
         headers={"Authorization": f"Bearer {api_key}"},
         timeout=load_timeout("tts", 60),
@@ -634,7 +634,7 @@ def _create_voice_model(name: str, clip: bytes, api_key: str) -> str:
     `visibility=private` keeps the clone out of the public library — and Fish
     only requires a cover image for public voices, which we do not have.
     """
-    resp = requests.post(
+    resp = get_http_session().post(
         _MODEL_API_URL,
         headers={"Authorization": f"Bearer {api_key}"},
         data={"type": "tts", "title": name, "train_mode": "fast", "visibility": "private"},
@@ -655,7 +655,7 @@ def _wait_until_trained(model_id: str, api_key: str) -> None:
     url = f"{_MODEL_API_URL}/{model_id}"
     while True:
         try:
-            resp = requests.get(
+            resp = get_http_session().get(
                 url,
                 headers={"Authorization": f"Bearer {api_key}"},
                 timeout=load_timeout("tts", 60),
@@ -813,7 +813,7 @@ def _post(payload: dict, headers: dict, msgpack: bool) -> bytes:
     else:
         kwargs = {"json": payload}
 
-    with requests.post(
+    with get_http_session().post(
         _API_URL, headers=headers, timeout=load_timeout("tts", 120), stream=True, **kwargs
     ) as resp:
         if resp.status_code != 200:

@@ -28,7 +28,7 @@ from pathlib import Path
 
 import requests
 
-from core.utils import load_key, except_handler, load_timeout
+from core.utils import load_key, except_handler, load_timeout, get_http_session
 
 
 # ---------------------------------------------------------------------------
@@ -184,7 +184,7 @@ def _call_mimo_api(
         "Content-Type": "application/json",
     }
 
-    resp = requests.post(url, headers=headers, json=payload, timeout=timeout)
+    resp = get_http_session().post(url, headers=headers, json=payload, timeout=timeout)
     # Don't blindly raise_for_status — read body for diagnostics.
     if resp.status_code != 200:
         snippet = resp.text[:500] if resp.text else "<empty body>"

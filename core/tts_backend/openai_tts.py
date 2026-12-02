@@ -1,7 +1,7 @@
 from pathlib import Path
 import requests
 import json
-from core.utils import load_key, except_handler, load_timeout
+from core.utils import load_key, except_handler, load_timeout, get_http_session
 
 BASE_URL = "https://api.302.ai/v1/audio/speech"
 VOICE_LIST = ["alloy", "echo", "fable", "onyx", "nova", "shimmer"]
@@ -34,7 +34,7 @@ def openai_tts(text, save_path, voice_cfg=None):
     speech_file_path = Path(save_path)
     speech_file_path.parent.mkdir(parents=True, exist_ok=True)
     
-    response = requests.post(BASE_URL, headers=headers, data=payload, timeout=load_timeout("tts", 60))
+    response = get_http_session().post(BASE_URL, headers=headers, data=payload, timeout=load_timeout("tts", 60))
     
     if response.status_code == 200:
         with open(speech_file_path, 'wb') as f:

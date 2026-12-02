@@ -40,7 +40,7 @@ def _request_with_retry(method, url, *, retries=4, action="Soniox request", **kw
     last_error = None
     for attempt in range(retries):
         try:
-            r = requests.request(method, url, **kwargs)
+            r = get_http_session().request(method, url, **kwargs)
             r.raise_for_status()
             return r
         except _TRANSIENT_ERRORS as exc:
@@ -69,7 +69,7 @@ def _upload_file(api_key, audio_path):
         try:
             with open(audio_path, "rb") as fp:
                 files = {"file": (os.path.basename(audio_path), fp, "audio/mpeg")}
-                r = requests.post(
+                r = get_http_session().post(
                     f"{BASE_URL}/v1/files",
                     headers=_auth_headers(api_key),
                     files=files,

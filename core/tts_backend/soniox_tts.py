@@ -5,7 +5,7 @@ import threading
 import time
 import requests
 from pydub import AudioSegment, silence
-from core.utils import load_key, except_handler, load_timeout, rprint
+from core.utils import load_key, except_handler, load_timeout, rprint, get_http_session
 
 # Soniox Text-to-Speech backend.
 # Docs: https://soniox.com/docs/tts/rest-api/generate-speech
@@ -105,7 +105,7 @@ def list_models(api_key=None) -> list:
     missing from v2), so a voice picked for one model can be invalid on another.
     """
     api_key = api_key or _load_api_key()
-    resp = requests.get(_MODELS_API_URL, headers=_voice_headers(api_key),
+    resp = get_http_session().get(_MODELS_API_URL, headers=_voice_headers(api_key),
                         timeout=load_timeout("tts", 60))
     if resp.status_code != 200:
         raise Exception(f"Soniox model list failed {resp.status_code}: {resp.text[:300]}")
@@ -124,7 +124,7 @@ def list_model_voices(model=None, api_key=None) -> list:
 def list_voices(api_key=None) -> list:
     """Every custom voice in the project."""
     api_key = api_key or _load_api_key()
-    resp = requests.get(_VOICES_API_URL, headers=_voice_headers(api_key),
+    resp = get_http_session().get(_VOICES_API_URL, headers=_voice_headers(api_key),
                         timeout=load_timeout("tts", 60))
     if resp.status_code != 200:
         raise Exception(f"Soniox voice list failed {resp.status_code}: {resp.text[:300]}")
@@ -134,7 +134,7 @@ def list_voices(api_key=None) -> list:
 def delete_voice(voice_id, api_key=None) -> None:
     """Free one of the 20 voice slots an organisation gets."""
     api_key = api_key or _load_api_key()
-    resp = requests.delete(f"{_VOICES_API_URL}/{voice_id}",
+    resp = get_http_session().delete(f"{_VOICES_API_URL}/{voice_id}",
                            headers=_voice_headers(api_key),
                            timeout=load_timeout("tts", 60))
     if resp.status_code not in (200, 204):
@@ -202,7 +202,7 @@ def _prepare_reference_clip(ref_wav: Path) -> bytes:
 
 
 def _create_voice(name: str, clip: bytes, api_key: str) -> str:
-    resp = requests.post(
+    resp = get_http_session().post(
         _VOICES_API_URL,
         headers=_voice_headers(api_key),
         data={"name": name},
@@ -387,7 +387,7 @@ def soniox_tts(text, save_as, voice_cfg=None, speed=None):
         "Authorization": f"Bearer {api_key}",
         "Content-Type": "application/json",
     }
-    resp = requests.post(_API_URL, headers=headers, json=payload,
+    resp = get_http_session().post(_API_URL, headers=headers, json=payload,
                          timeout=load_timeout("tts", 60))
     if resp.status_code != 200:
         raise Exception(f"Soniox TTS API error {resp.status_code}: {resp.text[:500]}")

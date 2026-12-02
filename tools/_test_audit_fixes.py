@@ -222,5 +222,116 @@ class TextAndCacheTests(unittest.TestCase):
         self.assertNotEqual(s1, s2)
 
 
+class PerformanceOptimizationTests(unittest.TestCase):
+    def test_get_audio_duration_reads_wav_without_spawning_ffmpeg(self):
+        ap = importlib.import_module("core.asr_backend.audio_preprocess")
+        with tempfile.TemporaryDirectory() as tmp:
+            wav = Path(tmp) / "clip.wav"
+            Sine(440, sample_rate=16000).to_audio_segment(duration=1250).export(str(wav), format="wav")
+            with patch.object(ap.subprocess, "Popen", side_effect=AssertionError("ffmpeg must not run for WAV")):
+                dur = ap.get_audio_duration(str(wav))
+            self.assertAlmostEqual(dur, 1.25, delta=0.01)
+
+    def test_http_session_pool_reuses_per_thread_and_isolates_across_threads(self):
+        import threading
+
+        hp = importlib.import_module("core.utils.http_pool")
+        s1 = hp.get_http_session()
+        s2 = hp.get_http_session()
+        self.assertIs(s1, s2)
+
+        other = []
+        t = threading.Thread(target=lambda: other.append(hp.get_http_session()))
+        t.start()
+        t.join()
+        self.assertEqual(len(other), 1)
+        self.assertIsNot(s1, other[0])
+
+    def test_silero_vad_prefers_onnx_when_onnxruntime_is_installed(self):
+        import importlib.util
+
+        if importlib.util.find_spec("onnxruntime") is None:
+            self.skipTest("onnxruntime not installed")
+        vad = importlib.import_module("core.tts_backend.tts_vad")
+        vad._get_tts_vad_model.cache_clear()
+        model = vad._get_tts_vad_model()
+        self.assertIn("Onnx", type(model).__name__)
+
+    def test_gen_audio_streams_chunk_adjustment_while_later_tts_still_runs(self):
+        import threading
+
+        gen = importlib.import_module("core._10_gen_audio")
+        chunk0_adjusted = threading.Event()
+        events = []
+
+        tasks_df = pd.DataFrame([
+            {
+                "number": 1, "lines": ["hello"], "text": "hello",
+                "start_time": "00:00:00.000", "end_time": "00:00:01.000",
+                "duration": 1.0, "gap": 2.0, "tolerance": 1.5, "tol_dur": 2.5,
+                "cut_off": 1, "speaker_id": None,
+            },
+            {
+                "number": 2, "lines": ["world"], "text": "world",
+                "start_time": "00:00:03.000", "end_time": "00:00:04.000",
+                "duration": 1.0, "gap": 1.0, "tolerance": 1.0, "tol_dur": 2.0,
+                "cut_off": 1, "speaker_id": None,
+            },
+        ])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            def fake_process_row(row, df):
+                num = int(row["number"])
+                if num == 2:
+                    # Wait briefly so chunk 0's streamed ffmpeg worker can overlap with row 2's TTS.
+                    chunk0_adjusted.wait(timeout=3.0)
+                wav = root / f"{num}_0_temp.wav"
+                Sine(440, sample_rate=16000).to_audio_segment(duration=800).export(str(wav), format="wav")
+                events.append(("tts", num))
+                return num, 0.8
+
+            def fake_adjust(src, dst, sf):
+                Path(dst).write_bytes(Path(src).read_bytes())
+                if Path(src).name.startswith("1_"):
+                    events.append(("adjust", 1))
+                    chunk0_adjusted.set()
+                else:
+                    events.append(("adjust", 2))
+
+            cfg = {
+                "tts_method": "fish_audio_tts",
+                "tts_max_workers": 2,
+                "ffmpeg_max_workers": 2,
+                "max_workers": 2,
+                "speed_factor.min": 1.0,
+                "speed_factor.accept": 1.2,
+                "speed_factor.max": 1.5,
+            }
+            with (
+                patch.object(gen, "TEMP_FILE_TEMPLATE", str(root / "{}_temp.wav")),
+                patch.object(gen, "OUTPUT_FILE_TEMPLATE", str(root / "{}.wav")),
+                patch.object(gen, "load_key", side_effect=lambda k: cfg[k]),
+                patch.object(gen, "load_positive_int", return_value=2),
+                patch.object(gen, "_invalidate_stale_tts_cache"),
+                patch.object(gen, "process_row", side_effect=fake_process_row),
+                patch.object(gen, "adjust_audio_speed", side_effect=fake_adjust),
+                patch.object(gen, "rprint"),
+            ):
+                # Force row 2 into the parallel pool (warmup=1) or even during warmup
+                # row 1 finishes before row 2 starts and immediately dispatches chunk 0!
+                df_out, plans, durations = gen._generate_and_stream_adjust(tasks_df.copy())
+                self.assertTrue(chunk0_adjusted.is_set(), "chunk 0 adjust must start before row 2 finishes TTS")
+                self.assertIsNotNone(plans)
+                self.assertEqual(set(durations.keys()), {(1, 0), (2, 0)})
+                df_final = gen.merge_chunks(df_out, precomputed_plans=plans, precomputed_durations=durations)
+
+            self.assertEqual(len(df_final["new_sub_times"].iloc[0]), 1)
+            self.assertEqual(len(df_final["new_sub_times"].iloc[1]), 1)
+            # Chunk 0 adjustment must occur BEFORE row 2 finishes TTS (true streaming overlap).
+            self.assertLess(events.index(("adjust", 1)), events.index(("tts", 2)))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -1,7 +1,7 @@
 from pathlib import Path
 from xml.sax.saxutils import escape as xml_escape
 import requests
-from core.utils import load_key, load_timeout, except_handler
+from core.utils import load_key, load_timeout, except_handler, get_http_session
 
 @except_handler("Failed to generate audio using Azure TTS", retry=3, delay=1)
 def azure_tts(text: str, save_path: str, voice_cfg: dict = None) -> None:
@@ -29,7 +29,7 @@ def azure_tts(text: str, save_path: str, voice_cfg: dict = None) -> None:
        'Content-Type': 'application/ssml+xml'
     }
 
-    response = requests.post(
+    response = get_http_session().post(
         url,
         headers=headers,
         data=payload.encode("utf-8"),

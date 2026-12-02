@@ -543,9 +543,15 @@ def _invalidate_stale_tts_cache(current_method: str) -> None:
         pass
 
 
-def generate_tts_audio(tasks_df: pd.DataFrame) -> pd.DataFrame:
-    """Generate TTS audio sequentially and calculate actual duration"""
-    tasks_df['real_dur'] = 0
+def generate_tts_audio(tasks_df: pd.DataFrame, on_row_done=None) -> pd.DataFrame:
+    """Generate TTS audio and calculate actual duration.
+
+    When ``on_row_done`` is provided, it is invoked on the main thread right
+    after each row's ``real_dur`` is recorded in ``tasks_df``. Callers use this
+    to start ffmpeg speed adjustment on completed chunks while later rows are
+    still waiting on cloud TTS APIs (true streaming overlap with zero races).
+    """
+    tasks_df['real_dur'] = 0.0
     rprint("[bold green]Starting TTS audio generation...[/bold green]")
 
     # Backend-specific housekeeping, run once before any line is generated.
@@ -562,21 +568,23 @@ def generate_tts_audio(tasks_df: pd.DataFrame) -> pd.DataFrame:
         except Exception as e:  # noqa: BLE001 - housekeeping must not stop a run
             rprint(f"[yellow]Fish Audio pre-run housekeeping skipped: {e}[/yellow]")
 
-    
+
     with Progress() as progress:
         task = progress.add_task("[cyan]Generating TTS audio...", total=len(tasks_df))
-        
+
         # warm up for first 5 rows
         warmup_size = min(WARMUP_SIZE, len(tasks_df))
         for _, row in tasks_df.head(warmup_size).iterrows():
             try:
                 number, real_dur = process_row(row, tasks_df)
                 tasks_df.loc[tasks_df['number'] == number, 'real_dur'] = real_dur
+                if on_row_done is not None:
+                    on_row_done(number)
                 progress.advance(task)
             except Exception as e:
                 rprint(f"[red]Error: Error in warmup: {str(e)}[/red]")
                 raise e
-        
+
         # for gpt_sovits, do not use parallel to avoid mistakes
         max_workers = load_positive_int("tts_max_workers", fallback_key="max_workers", default=1) if load_key("tts_method") != "gpt_sovits" else 1
         # parallel processing for remaining tasks
@@ -587,11 +595,13 @@ def generate_tts_audio(tasks_df: pd.DataFrame) -> pd.DataFrame:
                     executor.submit(process_row, row, tasks_df)
                     for _, row in remaining_tasks.iterrows()
                 ]
-                
+
                 for future in as_completed(futures):
                     try:
                         number, real_dur = future.result()
                         tasks_df.loc[tasks_df['number'] == number, 'real_dur'] = real_dur
+                        if on_row_done is not None:
+                            on_row_done(number)
                         progress.advance(task)
                     except Exception as e:
                         rprint(f"[red]Error: Error: {str(e)}[/red]")
@@ -692,16 +702,40 @@ def fit_chunk_audio(tasks_df, start_index, end_index, durations, available_durat
     return keep_gaps
 
 
-def merge_chunks(tasks_df: pd.DataFrame) -> pd.DataFrame:
+def _chunk_ranges(tasks_df: pd.DataFrame) -> list[tuple[int, int]]:
+    """Return inclusive (start_idx, end_idx) chunk boundaries defined by cut_off == 1."""
+    ranges: list[tuple[int, int]] = []
+    if tasks_df.empty:
+        return ranges
+    chunk_start = 0
+    last_idx = len(tasks_df) - 1
+    for pos in range(len(tasks_df)):
+        if tasks_df.iloc[pos]['cut_off'] == 1 or pos == last_idx:
+            ranges.append((chunk_start, pos))
+            chunk_start = pos + 1
+    return ranges
+
+
+def _adjust_one_ffmpeg(number, line_index: int, temp_file: str, output_file: str, speed_factor: float):
+    adjust_audio_speed(temp_file, output_file, speed_factor)
+    return (number, line_index), get_audio_duration(output_file)
+
+
+def merge_chunks(
+    tasks_df: pd.DataFrame,
+    *,
+    precomputed_plans: Optional[list] = None,
+    precomputed_durations: Optional[dict] = None,
+) -> pd.DataFrame:
     """Merge audio chunks and adjust timeline.
 
-    Two-pass design (ffmpeg/ffprobe used to be the wall-clock bottleneck because
-    every chunk waited for the previous one to finish):
+    Two-pass design (with optional streaming Pass 1 overlapped with TTS):
       Pass 0 (plan): walk tasks_df once, decide chunk boundaries / speed_factor
                      and collect every (temp -> output) ffmpeg job.
       Pass 1 (parallel I/O): run all ``adjust_audio_speed`` +
                      ``get_audio_duration`` calls through a ThreadPoolExecutor
-                     and cache durations keyed by (number, line_index).
+                     and cache durations keyed by (number, line_index). Skipped
+                     when Pass 1 already ran incrementally during TTS generation.
       Pass 2 (serial timeline): rebalance overlong chunks using measured clip
                      durations, then build every subtitle timestamp from the
                      final audio. A tolerated overrun reduces the next chunk's
@@ -713,79 +747,75 @@ def merge_chunks(tasks_df: pd.DataFrame) -> pd.DataFrame:
 
     tasks_df['new_sub_times'] = None
 
-    # ── Pass 0: plan chunks and enumerate every ffmpeg job up front ─────────
-    chunk_plans = []   # [{start_idx, end_idx, chunk_df, speed_factor, keep_gaps}, ...]
-    jobs = []          # [(number, line_index, temp_file, output_file, speed_factor), ...]
-    chunk_start = 0
-    last_idx = len(tasks_df) - 1
-    for index, row in tasks_df.iterrows():
-        if row['cut_off'] != 1 and index != last_idx:
-            continue
-        chunk_df = tasks_df.iloc[chunk_start:index + 1].reset_index(drop=True)
-        speed_factor, keep_gaps = process_chunk(chunk_df, accept, min_speed)
-        chunk_plans.append({
-            'start_idx': chunk_start,
-            'end_idx': index,
-            'chunk_df': chunk_df,
-            'speed_factor': speed_factor,
-            'keep_gaps': keep_gaps,
-        })
-        for _, r in chunk_df.iterrows():
-            number = r['number']
-            lines = parse_lines_value(r['lines'])
-            speaker_id = get_row_speaker_id(r)
-            for line_index, line in enumerate(lines):
-                jobs.append((
-                    number,
-                    line_index,
-                    TEMP_FILE_TEMPLATE.format(f"{number}_{line_index}"),
-                    OUTPUT_FILE_TEMPLATE.format(f"{number}_{line_index}"),
-                    speed_factor,
-                    str(line),
-                    speaker_id,
-                ))
-        chunk_start = index + 1
+    if precomputed_plans is not None and precomputed_durations is not None:
+        chunk_plans = precomputed_plans
+        durations = dict(precomputed_durations)
+    else:
+        # ── Pass 0: plan chunks and enumerate every ffmpeg job up front ─────────
+        chunk_plans = []   # [{start_idx, end_idx, chunk_df, speed_factor, keep_gaps}, ...]
+        jobs = []          # [(number, line_index, temp_file, output_file, speed_factor, text, speaker_id), ...]
+        for chunk_start, index in _chunk_ranges(tasks_df):
+            chunk_df = tasks_df.iloc[chunk_start:index + 1].reset_index(drop=True)
+            speed_factor, keep_gaps = process_chunk(chunk_df, accept, min_speed)
+            chunk_plans.append({
+                'start_idx': chunk_start,
+                'end_idx': index,
+                'chunk_df': chunk_df,
+                'speed_factor': speed_factor,
+                'keep_gaps': keep_gaps,
+            })
+            for _, r in chunk_df.iterrows():
+                number = r['number']
+                lines = parse_lines_value(r['lines'])
+                speaker_id = get_row_speaker_id(r)
+                for line_index, line in enumerate(lines):
+                    jobs.append((
+                        number,
+                        line_index,
+                        TEMP_FILE_TEMPLATE.format(f"{number}_{line_index}"),
+                        OUTPUT_FILE_TEMPLATE.format(f"{number}_{line_index}"),
+                        speed_factor,
+                        str(line),
+                        speaker_id,
+                    ))
 
-    # ── Pass 1: parallel ffmpeg atempo + ffprobe duration probe ─────────────
-    # ffmpeg_max_workers controls just this stage; falls back to the shared
-    # ``max_workers`` (default 4) so existing configs keep working unchanged.
-    max_workers = load_positive_int(
-        "ffmpeg_max_workers", fallback_key="max_workers", default=4
-    )
-    durations: dict = {}
-    # Resolved once: every job asks the same question and load_key re-reads config.
-    use_native_speed = native_speed_enabled()
+        # ── Pass 1: parallel ffmpeg atempo + duration probe ──────────────────────
+        max_workers = load_positive_int(
+            "ffmpeg_max_workers", fallback_key="max_workers", default=4
+        )
+        durations = {}
+        use_native_speed = native_speed_enabled()
 
-    def _do_one(job):
-        number, line_index, temp_file, output_file, sf, text, speaker_id = job
-        handled = False
-        if use_native_speed:
-            try:
-                handled = render_line_at_native_speed(
-                    text, temp_file, output_file, sf, number, tasks_df, speaker_id
-                )
-            except Exception as e:  # noqa: BLE001 - never let this break the pipeline
-                rprint(
-                    f"[yellow]Native-speed render failed for {number}_{line_index} "
-                    f"({type(e).__name__}: {str(e)[:120]}); falling back to ffmpeg[/yellow]"
-                )
-                handled = False
-        if not handled:
-            adjust_audio_speed(temp_file, output_file, sf)
-        ad_dur = get_audio_duration(output_file)
-        return (number, line_index), ad_dur
+        def _do_one(job):
+            number, line_index, temp_file, output_file, sf, text, speaker_id = job
+            handled = False
+            if use_native_speed:
+                try:
+                    handled = render_line_at_native_speed(
+                        text, temp_file, output_file, sf, number, tasks_df, speaker_id
+                    )
+                except Exception as e:  # noqa: BLE001 - never let this break the pipeline
+                    rprint(
+                        f"[yellow]Native-speed render failed for {number}_{line_index} "
+                        f"({type(e).__name__}: {str(e)[:120]}); falling back to ffmpeg[/yellow]"
+                    )
+                    handled = False
+            if not handled:
+                adjust_audio_speed(temp_file, output_file, sf)
+            ad_dur = get_audio_duration(output_file)
+            return (number, line_index), ad_dur
 
-    if jobs:
-        how = "native TTS speed" if use_native_speed else "ffmpeg atempo"
-        rprint(f"[blue]Adjusting {len(jobs)} audio segment(s) via {how} with {max_workers} parallel worker(s)...[/blue]")
-        with Progress() as progress:
-            task = progress.add_task("[cyan]Adjusting audio speed...", total=len(jobs))
-            with ThreadPoolExecutor(max_workers=max_workers) as executor:
-                futures = [executor.submit(_do_one, j) for j in jobs]
-                for future in as_completed(futures):
-                    key, ad_dur = future.result()  # let exceptions surface
-                    durations[key] = ad_dur
-                    progress.advance(task)
+        if jobs:
+            how = "native TTS speed" if use_native_speed else "ffmpeg atempo"
+            rprint(f"[blue]Adjusting {len(jobs)} audio segment(s) via {how} with {max_workers} parallel worker(s)...[/blue]")
+            with Progress() as progress:
+                task = progress.add_task("[cyan]Adjusting audio speed...", total=len(jobs))
+                with ThreadPoolExecutor(max_workers=max_workers) as executor:
+                    futures = [executor.submit(_do_one, j) for j in jobs]
+                    for future in as_completed(futures):
+                        key, ad_dur = future.result()  # let exceptions surface
+                        durations[key] = ad_dur
+                        progress.advance(task)
 
     # ── Pass 2: fit whole chunks, then build the final timeline ─────────────
     previous_end_time = 0.0
@@ -827,25 +857,113 @@ def merge_chunks(tasks_df: pd.DataFrame) -> pd.DataFrame:
     rprint("[bold green]OK: Audio chunks processing completed![/bold green]")
     return tasks_df
 
+def _generate_and_stream_adjust(tasks_df: pd.DataFrame) -> tuple[pd.DataFrame, Optional[list], Optional[dict]]:
+    """Run TTS generation and stream completed chunks straight to ffmpeg atempo.
+
+    When using a non-native-speed TTS backend, local ffmpeg workers stay idle
+    during cloud TTS requests. Each chunk's speed_factor only depends on the
+    rows inside that chunk, so as soon as a chunk's last row finishes TTS we
+    dispatch its atempo jobs immediately in the background — eliminating almost
+    all Pass 1 wall-clock wait with bit-identical chunk speed factors.
+    """
+    if native_speed_enabled() or tasks_df.empty:
+        return generate_tts_audio(tasks_df), None, None
+
+    ranges = _chunk_ranges(tasks_df)
+    if not ranges:
+        return generate_tts_audio(tasks_df), None, None
+
+    accept = load_key("speed_factor.accept")
+    min_speed = load_key("speed_factor.min")
+    ffmpeg_workers = load_positive_int("ffmpeg_max_workers", fallback_key="max_workers", default=4)
+
+    number_to_chunk: dict = {}
+    remaining_in_chunk: list[int] = []
+    for chunk_idx, (start_idx, end_idx) in enumerate(ranges):
+        chunk_numbers = tasks_df.iloc[start_idx:end_idx + 1]['number'].tolist()
+        remaining_in_chunk.append(len(chunk_numbers))
+        for num in chunk_numbers:
+            number_to_chunk[num] = chunk_idx
+
+    chunk_plans: list[Optional[dict]] = [None] * len(ranges)
+    adjust_futures = []
+    durations: dict = {}
+
+    executor = ThreadPoolExecutor(max_workers=ffmpeg_workers)
+    try:
+        def _on_row_done(number):
+            chunk_idx = number_to_chunk.get(number)
+            if chunk_idx is None:
+                return
+            remaining_in_chunk[chunk_idx] -= 1
+            if remaining_in_chunk[chunk_idx] != 0:
+                return
+            start_idx, end_idx = ranges[chunk_idx]
+            chunk_df = tasks_df.iloc[start_idx:end_idx + 1].reset_index(drop=True)
+            speed_factor, keep_gaps = process_chunk(chunk_df, accept, min_speed)
+            chunk_plans[chunk_idx] = {
+                'start_idx': start_idx,
+                'end_idx': end_idx,
+                'chunk_df': chunk_df,
+                'speed_factor': speed_factor,
+                'keep_gaps': keep_gaps,
+            }
+            for _, r in chunk_df.iterrows():
+                row_num = r['number']
+                lines = parse_lines_value(r['lines'])
+                for line_index in range(len(lines)):
+                    adjust_futures.append(
+                        executor.submit(
+                            _adjust_one_ffmpeg,
+                            row_num,
+                            line_index,
+                            TEMP_FILE_TEMPLATE.format(f"{row_num}_{line_index}"),
+                            OUTPUT_FILE_TEMPLATE.format(f"{row_num}_{line_index}"),
+                            speed_factor,
+                        )
+                    )
+
+        tasks_df = generate_tts_audio(tasks_df, on_row_done=_on_row_done)
+
+        if adjust_futures:
+            rprint(f"[blue]Finalizing {len(adjust_futures)} streamed ffmpeg adjustment(s)...[/blue]")
+            for future in as_completed(adjust_futures):
+                key, ad_dur = future.result()
+                durations[key] = ad_dur
+    except Exception:
+        executor.shutdown(wait=False, cancel_futures=True)
+        raise
+    else:
+        executor.shutdown(wait=True)
+
+    if any(plan is None for plan in chunk_plans):
+        return tasks_df, None, None
+    return tasks_df, chunk_plans, durations
+
+
 def gen_audio() -> None:
     """Main function: Generate audio and process timeline"""
     with _unvoiced_lock:
         _UNVOICED_LINES.clear()
     rprint("[bold magenta]Starting audio generation process...[/bold magenta]")
-    
+
     # Step1: Create necessary directories
     os.makedirs(_AUDIO_TMP_DIR, exist_ok=True)
     os.makedirs(_AUDIO_SEGS_DIR, exist_ok=True)
-    
+
     # Step2: Load task file
     tasks_df = pd.read_excel(_8_1_AUDIO_TASK)
     rprint("[green]Loaded task file successfully[/green]")
-    
-    # Step3: Generate TTS audio
-    tasks_df = generate_tts_audio(tasks_df)
-    
-    # Step4: Merge audio chunks
-    tasks_df = merge_chunks(tasks_df)
+
+    # Step3 & Pass 1: Generate TTS audio while streaming completed chunks to ffmpeg
+    tasks_df, precomputed_plans, precomputed_durations = _generate_and_stream_adjust(tasks_df)
+
+    # Step4: Merge audio chunks (Pass 2 timeline fit; skips Pass 1 when streamed)
+    tasks_df = merge_chunks(
+        tasks_df,
+        precomputed_plans=precomputed_plans,
+        precomputed_durations=precomputed_durations,
+    )
     
     # Surface any line that never got audible speech before the run reports success.
     print_unvoiced_summary()

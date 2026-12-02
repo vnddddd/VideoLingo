@@ -99,8 +99,34 @@ def translate_all():
     subtitle_output_configs = [('trans_subs_for_audio.srt', ['Translation'])]
     df_time = align_timestamp(df_text, df_translate, subtitle_output_configs, output_dir=None, for_display=False)
     console.print(df_time)
-    # apply check_len_then_trim to df_time['Translation'], only when duration > MIN_TRIM_DURATION.
-    df_time['Translation'] = df_time.apply(lambda x: check_len_then_trim(x['Translation'], x['duration']) if x['duration'] > load_key("min_trim_duration") else x['Translation'], axis=1)
+    # Apply check_len_then_trim concurrently to rows whose duration > min_trim_duration.
+    # Previously df_time.apply(...) ran serially, blocking for minutes when many lines
+    # needed LLM shortening.
+    min_trim_dur = load_key("min_trim_duration")
+    trim_indices = [idx for idx, row in df_time.iterrows() if row['duration'] > min_trim_dur]
+    if trim_indices:
+        trim_workers = min(
+            len(trim_indices),
+            load_positive_int("api.max_workers", fallback_key="max_workers", default=1),
+        )
+        if trim_workers <= 1:
+            for idx in trim_indices:
+                df_time.at[idx, 'Translation'] = check_len_then_trim(
+                    df_time.at[idx, 'Translation'], df_time.at[idx, 'duration']
+                )
+        else:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=trim_workers) as executor:
+                future_to_idx = {
+                    executor.submit(
+                        check_len_then_trim,
+                        df_time.at[idx, 'Translation'],
+                        df_time.at[idx, 'duration'],
+                    ): idx
+                    for idx in trim_indices
+                }
+                for future in concurrent.futures.as_completed(future_to_idx):
+                    idx = future_to_idx[future]
+                    df_time.at[idx, 'Translation'] = future.result()
     console.print(df_time)
     
     df_time.to_excel(_4_2_TRANSLATION, index=False)

@@ -3,7 +3,7 @@ import io
 import json
 import requests
 from pydub import AudioSegment
-from core.utils import load_key, except_handler, load_timeout
+from core.utils import load_key, except_handler, load_timeout, get_http_session
 
 # Qwen3-TTS (Alibaba Cloud Bailian / DashScope) text-to-speech backend.
 # Docs: https://bailian.console.aliyun.com/?tab=doc#/doc/?type=model&url=2879134
@@ -61,7 +61,8 @@ def qwen3_tts(text, save_as, voice_cfg=None):
     headers = {"Authorization": f"Bearer {api_key}"}
 
     # 1. request synthesis -> obtain audio url
-    resp = requests.post(url, headers=headers, json=payload,
+    session = get_http_session()
+    resp = session.post(url, headers=headers, json=payload,
                          timeout=load_timeout("tts", 60))
     if resp.status_code != 200:
         raise Exception(f"Qwen3-TTS API error {resp.status_code}: {resp.text[:500]}")
@@ -75,7 +76,7 @@ def qwen3_tts(text, save_as, voice_cfg=None):
         )
 
     # 2. download audio bytes
-    audio_resp = requests.get(audio_url, timeout=load_timeout("tts", 60))
+    audio_resp = session.get(audio_url, timeout=load_timeout("tts", 60))
     if audio_resp.status_code != 200:
         raise Exception(
             f"Qwen3-TTS: failed to download audio ({audio_resp.status_code}) from {audio_url}"
