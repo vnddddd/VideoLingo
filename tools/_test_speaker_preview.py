@@ -234,20 +234,21 @@ class GlobalCloneModelTests(unittest.TestCase):
 
     def test_fish_custom_and_dynamic_clone(self):
         for mode in ("custom", "dynamic"):
-            with self.subTest(mode=mode):
-                self.assertEqual(
-                    self.model(**{
-                        "tts_method": "fish_audio_tts",
-                        "fish_audio_tts.mode": mode,
-                        "fish_audio_tts.model": "s2.1-pro-free",
-                    }),
-                    "s2.1-pro-free",
-                )
+            for model in ("s3-pro-free", "s3-pro", "s2.1-pro-free"):
+                with self.subTest(mode=mode, model=model):
+                    self.assertEqual(
+                        self.model(**{
+                            "tts_method": "fish_audio_tts",
+                            "fish_audio_tts.mode": mode,
+                            "fish_audio_tts.model": model,
+                        }),
+                        model,
+                    )
 
     def test_fish_preset_keeps_the_picker(self):
         self.assertIsNone(self.model(**{
             "tts_method": "fish_audio_tts", "fish_audio_tts.mode": "preset",
-            "fish_audio_tts.model": "s2.1-pro-free",
+            "fish_audio_tts.model": "s3-pro-free",
         }))
 
     def test_fish_s1_is_paid_only_and_not_multi_speaker(self):

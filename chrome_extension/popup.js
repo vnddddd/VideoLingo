@@ -187,10 +187,12 @@ const OPTIONS = {
     ["dynamic", "Refer_dynamic"]
   ],
   "fish_audio_tts.model": [
-    ["s2.1-pro-free", "s2.1-pro-free（免费档，推荐先用这个）"],
+    ["s3-pro-free", "s3-pro-free（免费档，推荐，S3 Pro 同款模型）"],
+    ["s3-pro", "s3-pro（推荐付费档，需付费 API 额度）"],
+    ["s2.1-pro-free", "s2.1-pro-free（旧免费档，官方已路由至 s3-pro-free）"],
     ["s2.1-pro", "s2.1-pro（需付费 API 额度）"],
     ["s2-pro", "s2-pro（需付费 API 额度）"],
-    ["s1", "s1（仅付费，不支持多说话人）"]
+    ["s1", "s1（已弃用，仅付费，不支持多说话人）"]
   ],
   "fish_audio_tts.mode": [
     ["preset", "Preset - 用 Fish 语音库的音色"],

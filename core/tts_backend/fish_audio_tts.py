@@ -10,7 +10,7 @@ Those two are *resellers*, not Fish Audio itself:
 * `sf_fishtts.py`   -> SiliconFlow, pinned to the older `fish-speech-1.4` model
 
 This module talks to the official `api.fish.audio` endpoint and therefore gets
-the S2.1-Pro family, proper voice cloning, and far more voices.
+the S3-Pro / S2.1-Pro family, proper voice cloning, and far more voices.
 
 Three modes (mirrors the naming `sf_fish_tts` already uses, so both UIs can
 reuse the existing Preset / Refer_stable / Refer_dynamic labels):
@@ -45,17 +45,17 @@ from core.utils.models import _AUDIO_REFERS_DIR
 _API_URL = "https://api.fish.audio/v1/tts"
 _MODEL_API_URL = "https://api.fish.audio/model"
 
-# `s2.1-pro-free` is the free-tier tier of S2.1-Pro: identical model, but
-# without the latency/availability guarantees of the paid tier. It is the right
-# default for a config that ships with a free-package key, and it still supports
-# multi-speaker tagging and zero-shot cloning. Switch to `s2.1-pro` once the
-# account carries paid API credit.
-_DEFAULT_MODEL = "s2.1-pro-free"
+# `s3-pro-free` is the free tier of S3 Pro: identical model at $0 under
+# fair-use limits (without enterprise TTFA/DPA/ZDR guarantees or `latency: low`).
+# It replaced `s2.1-pro-free` (which Fish now routes to `s3-pro-free`) and
+# supports multi-speaker tagging and zero-shot cloning. Switch to `s3-pro` once
+# the account carries paid API credit.
+_DEFAULT_MODEL = "s3-pro-free"
 
-# Models accepted by the API. `s1` is intentionally excluded from the default
-# path: it is a paid-only model (it answers 402 without API credit) and it does
-# not support the S2 speaker-tag syntax.
-KNOWN_MODELS = ["s2.1-pro-free", "s2.1-pro", "s2-pro", "s1"]
+# Models accepted by the API. `s1` is deprecated (retiring Dec 31, 2026) and
+# intentionally excluded from the default path: it is paid-only and does not
+# support S2/S3 multi-speaker tagging.
+KNOWN_MODELS = ["s3-pro-free", "s3-pro", "s2.1-pro-free", "s2.1-pro", "s2-pro", "s1"]
 
 # The API records which model a voice model was trained for. A voice built on a
 # different model family may not resolve, so the cache key includes the model.

@@ -835,7 +835,7 @@ def page_setting():
         elif select_tts == "fish_audio_tts":
             config_input(t("Fish Audio API Key"), "fish_audio_tts.api_key")
 
-            fish_audio_models = ["s2.1-pro-free", "s2.1-pro", "s2-pro", "s1"]
+            fish_audio_models = ["s3-pro-free", "s3-pro", "s2.1-pro-free", "s2.1-pro", "s2-pro", "s1"]
             current_fish_model = load_key("fish_audio_tts.model")
             selected_fish_model = st.selectbox(
                 t("Fish Audio Model"),
@@ -844,9 +844,9 @@ def page_setting():
                 if current_fish_model in fish_audio_models
                 else 0,
                 help=t(
-                    "s2.1-pro-free is the free tier of S2.1-Pro (same model, no "
-                    "latency guarantee). Switch to s2.1-pro once the account has "
-                    "paid API credit. s1 is paid-only."
+                    "s3-pro-free is the free tier of S3 Pro (same model under "
+                    "fair-use limits; replaces s2.1-pro-free). Switch to s3-pro "
+                    "once the account has paid API credit. s1 is deprecated and paid-only."
                 ),
             )
             if selected_fish_model != current_fish_model:

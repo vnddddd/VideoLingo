@@ -65,7 +65,7 @@ speaker uses that voice.
 ### 3. `clone`
 Use each speaker's preview clip as the reference for the globally selected TTS
 backend. For Fish Audio, all speakers use the configured model (for example,
-`s2.1-pro-free`) but have separate references and cloned voices. The configured
+`s3-pro-free`) but have separate references and cloned voices. The configured
 `custom` or `dynamic` mode is preserved; an explicit clone choice overrides
 `preset` with `custom`. Unsupported backends report an error.
 

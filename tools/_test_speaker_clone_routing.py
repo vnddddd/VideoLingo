@@ -51,7 +51,7 @@ class SpeakerCloneRoutingTests(unittest.TestCase):
                 for sid, path in self.refs.items()
             },
             "fish_audio_tts.api_key": "test-key",
-            "fish_audio_tts.model": "s2.1-pro-free",
+            "fish_audio_tts.model": "s3-pro-free",
             "fish_audio_tts.mode": "custom",
         }
         for module in (router, tts, fish):
@@ -80,7 +80,7 @@ class SpeakerCloneRoutingTests(unittest.TestCase):
             self.assertGreater(stream.getnframes(), 0)
 
     def test_fish_model_and_individual_references_reach_request(self):
-        for model in ("s2.1-pro-free", "s2.1-pro"):
+        for model in ("s3-pro-free", "s3-pro", "s2.1-pro-free", "s2.1-pro"):
             with self.subTest(model=model):
                 self.config["fish_audio_tts.model"] = model
                 for sid in ("1", "2"):
@@ -91,7 +91,7 @@ class SpeakerCloneRoutingTests(unittest.TestCase):
                     self.assertEqual(payload["reference_id"], f"voice-speaker_{sid}")
                     self.assertNotIn("references", payload)
                     self.assertFalse(msgpack)
-        self.assertEqual(self.post.call_count, 4)
+        self.assertEqual(self.post.call_count, 8)
         self.soniox.assert_not_called()
         self.global_ref.assert_not_called()
 
@@ -105,7 +105,7 @@ class SpeakerCloneRoutingTests(unittest.TestCase):
             self.assertEqual(payload["references"], [{
                 "audio": f"speaker_{sid}".encode(), "text": f"text-speaker_{sid}",
             }])
-            self.assertEqual(headers["model"], "s2.1-pro-free")
+            self.assertEqual(headers["model"], "s3-pro-free")
             self.assertTrue(msgpack)
         self.clone.assert_not_called()
         self.global_ref.assert_not_called()

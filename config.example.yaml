@@ -190,14 +190,14 @@ fish_tts:
 # Distinct from the two reseller backends above:
 #   fish_tts    -> 302.ai relay, limited to a hardcoded character list
 #   sf_fish_tts -> SiliconFlow, pinned to the older fish-speech-1.4 model
-# This one talks to api.fish.audio directly, so it gets the S2.1-Pro family
+# This one talks to api.fish.audio directly, so it gets the S3-Pro family
 # and real voice cloning. Get a key at https://fish.audio/app/api-keys
 fish_audio_tts:
   api_key: ''
-  # s2.1-pro-free is the free tier of S2.1-Pro (same model, no latency
-  # guarantee) and is the right default for a free-package key.
-  # Switch to 's2.1-pro' once the account carries paid API credit.
-  model: 's2.1-pro-free'
+  # s3-pro-free is the free tier of S3 Pro (same model at $0 under fair-use
+  # limits; replaces s2.1-pro-free) and is the right default for a free key.
+  # Switch to 's3-pro' once the account carries paid API credit.
+  model: 's3-pro-free'
   # preset  -> use reference_id below (no cloning)
   # custom  -> ID cloning: upload the reference once, then send only its id.
   #            Bandwidth-friendly; this is the recommended default.
